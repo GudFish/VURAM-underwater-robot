@@ -24,8 +24,8 @@
        Ax=V*T/(2*pi*sqrt(1+4*ratio^2)); Ay=ratio*Ax. No end-of-lap braking.
        World depth and initial tangent come from the actual starting pose. -->
   <arg name="episode_len_s" default="60.0"/>
-  <arg name="ref_speed" default="0.3"/>
-  <arg name="figure8_ratio" default="0.4"/>
+  <arg name="ref_speed" default="0.8"/>
+  <arg name="figure8_ratio" default="0.8"/>
 
   <arg name="dof_cmd_topic" default="/dof_cmd"/>
   <arg name="ready_topic" default="$(arg dof_cmd_topic)/ready"/>
@@ -55,6 +55,10 @@
   <arg name="imu_topic" default="/mavros/imu/data"/>
   <arg name="odom_ready_window" default="1.0"/>
   <arg name="odom_timeout" default="0.2"/>
+  <!-- 控制指令间隔看门狗阈值(s):两次指令发布间隔超过该值即锁存故障。
+       Jetson 上 20 Hz 控制循环偶发调度尖峰 ~0.19s,默认 0.25(5 个 tick)。
+       更严 = 0.1(2 tick,旧行为);更松可到 0.5。 -->
+  <arg name="command_interval_limit" default="0.25"/>
   <!-- MAVROS/DVL twist is body FLU by default; world-frame sources use true. -->
   <arg name="twist_in_world" default="false"/>
   <arg name="viz_frame_id" default="$(eval {'mavros': 'map', 'dvl': 'odom'}[arg('odom_source')])"/>
@@ -110,6 +114,7 @@
     <param name="imu_topic" value="$(arg imu_topic)"/>
     <param name="odom_ready_window" value="$(arg odom_ready_window)"/>
     <param name="odom_timeout" value="$(arg odom_timeout)"/>
+    <param name="command_interval_limit" value="$(arg command_interval_limit)"/>
     <param name="twist_in_world" value="$(arg twist_in_world)"/>
     <param name="cmd_topic" value="$(arg dof_cmd_topic)"/>
     <param name="state_topic" value="$(arg state_topic)"/>

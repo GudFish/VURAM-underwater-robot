@@ -98,6 +98,13 @@ class CollectionWatchdog:
 
     Publish and neutralization share a lock, so a late inference result cannot
     resume non-neutral commands after a fault has been detected.
+
+    ``timeout`` is the maximum allowed gap between two published control
+    commands (~command_interval_limit, default 0.25 s = 5 control ticks).
+    Transient scheduler stalls on shared Jetson hosts can push a single tick
+    past the previous 0.1 s limit; a gap this short is bridged by the thruster
+    bridge (1 s) and the FC override expiry (3 s), so only genuine stalls
+    should trip the watchdog.
     """
 
     def __init__(self, check, neutral, timeout=.1, detail=None):
@@ -347,7 +354,11 @@ def run_tracking_node(spec, episode_len_s, source_factory):
             return runtime_reason(pose.step(), now, ros_now)
 
         timing = ControlTiming()
-        watchdog = CollectionWatchdog(check, thrusters.set_zero, detail=timing.summary)
+        interval_limit = float(rospy.get_param('~command_interval_limit', 0.25))
+        if not np.isfinite(interval_limit) or interval_limit <= 0:
+            raise ValueError('command_interval_limit must be finite and positive')
+        watchdog = CollectionWatchdog(check, thrusters.set_zero,
+                                      timeout=interval_limit, detail=timing.summary)
 
         def publish(action):
             return watchdog.publish(action, thrusters.set_wrench_action)
