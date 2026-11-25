@@ -50,7 +50,7 @@
 
   <!-- ==================== 边界加载节点 ==================== -->
   <!-- 这一组参数用于配置规划边界、仿真边界以及 RViz 边界标记的生成方式。 -->
-  <node if="$(arg start_boundary)" name="boundary_loader" pkg="vuram_control" type="boundary_loader.py" output="screen">
+  <!-- <node if="$(arg start_boundary)" name="boundary_loader" pkg="vuram_control" type="boundary_loader.py" output="screen">
     <!-- 边界顶点来源：从 YAML 文件加载原始 GPS 边界点。 -->
     <rosparam command="load" file="$(find vuram_control)/config/boundary_points.yaml" />
 
@@ -67,7 +67,7 @@
     <param name="plan_marker_alpha" value="0.35"/>
     <param name="sim_marker_width" value="0.42"/>
     <param name="sim_marker_alpha" value="0.95"/>
-  </node>
+  </node> -->
 
   <!-- ==================== DVL 里程计节点（可选） ==================== -->
   <!-- use_dvl: 启动 DVL 驱动，发布 /dvl/odom（由 dvl_mode 选择，默认 20 Hz）、/dvl/velocity、
