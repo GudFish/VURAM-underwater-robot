@@ -4,7 +4,7 @@
 """
 功能：结合目标置信度、声学观测与边界约束，执行 belief-aware MPC 跟踪控制。
 输入：通过 ROS 参数以及目标、里程计、边界和感知话题接收规划输入。
-输出：发布目标、速度、偏航、障碍物或规划结果，并维护优化器内部状态。
+输出：发布速度、偏航和规划诊断结果，并维护优化器内部状态。
 """
 import sys
 from pathlib import Path
@@ -21,7 +21,6 @@ if str(SCRIPT_ROOT) not in sys.path:
     sys.path.insert(0, str(SCRIPT_ROOT))
 
 from utils.boundary_constraints import load_boundary_halfspaces
-from utils.sonar_obstacle_avoidance import SonarObstacleAvoidance
 
 
 def wrap_pi(angle):
@@ -85,7 +84,6 @@ class BeliefAwareMPCTracker:
         self.w_du = float(rospy.get_param('~w_du', 0.6))
         self.w_dyaw = float(rospy.get_param('~w_dyaw', 0.4))
         self.w_cte = float(rospy.get_param('~w_cte', 2.5))
-        self.w_obstacle = float(rospy.get_param('~w_obstacle', 10.0))
         self.w_sigma = float(rospy.get_param('~w_sigma', 1.2))
         self.w_bearing_trace = float(rospy.get_param('~w_bearing_trace', self.w_sigma))
         self.w_bearing_logdet = float(rospy.get_param('~w_bearing_logdet', 0.0))
@@ -182,7 +180,6 @@ class BeliefAwareMPCTracker:
         self.last_lam_g = None
         self.boundary_halfspaces = []
         self.boundary_ready = False
-        self.avoidance = SonarObstacleAvoidance()
         self.boundary_wait_start = rospy.Time.now()
         self.solver = None
         self.lbg = []
@@ -287,8 +284,7 @@ class BeliefAwareMPCTracker:
         w = ca.vertcat(u_cmd, v_cmd, yaw_cmd)
 
         scene_slots = max(self.active_scene_max_points, 0)
-        obstacle_slots = max(self.avoidance.max_obstacles, 0)
-        p = ca.SX.sym('P', 20 + 3 * scene_slots + 4 * obstacle_slots)
+        p = ca.SX.sym('P', 20 + 3 * scene_slots)
         rx = p[0]
         ry = p[1]
         rpsi = p[2]
@@ -310,7 +306,6 @@ class BeliefAwareMPCTracker:
         pvyvy = p[18]
         pvxvy = p[19]
         scene_base = 20
-        obstacle_base = scene_base + 3 * scene_slots
 
         m = ca.DM([[self.m11, 0.0, 0.0], [0.0, self.m22, self.m23], [0.0, self.m23, self.m33]])
         m_inv = ca.inv(m)
@@ -479,14 +474,6 @@ class BeliefAwareMPCTracker:
                 g.append(nx * rx + ny * ry)
                 lbg.append(c_boundary)
                 ubg.append(ca.inf)
-            for idx in range(obstacle_slots):
-                base = obstacle_base + 4 * idx
-                ox, oy, safe_radius, active = p[base], p[base + 1], p[base + 2], p[base + 3]
-                # 软代价（非硬约束）：障碍密集时优化仍可行，允许权衡跟踪与安全距离
-                dist_obs = ca.sqrt((rx - ox) * (rx - ox) + (ry - oy) * (ry - oy) + 1e-9)
-                violation = softplus_hinge(safe_radius - dist_obs)
-                norm_radius = ca.fmax(safe_radius, 0.5)
-                j = j + active * self.w_obstacle * (violation / norm_radius) * (violation / norm_radius)
 
         term_dx = tx - rx
         term_dy = ty - ry
@@ -779,9 +766,7 @@ class BeliefAwareMPCTracker:
             max(self.cov_floor, self.target_cov_vxvx),
             max(self.cov_floor, self.target_cov_vyvy),
             self.target_cov_vxvy,
-        ] + self.active_scene_parameters() + [
-            value for item in self.avoidance.obstacles_world(self.x, self.y, self.psi) for value in item
-        ]
+        ] + self.active_scene_parameters()
 
         args = {'x0': x0, 'lbx': self.lbx, 'ubx': self.ubx, 'lbg': self.lbg, 'ubg': self.ubg, 'p': p}
         if self.last_lam_x is not None and self.last_lam_g is not None:
@@ -818,7 +803,6 @@ class BeliefAwareMPCTracker:
         输入：`vx_body`、`vy_body`、`yaw` 为该函数执行所需的输入参数。
         输出：无显式返回；通过更新内部状态、发布消息或执行副作用完成功能。
         """
-        vx_body, vy_body, yaw, _ = self.avoidance.filter_command(vx_body, vy_body, yaw, self.u_max, self.v_max)
         vel_msg = Twist()
         vel_msg.linear.x = vx_body
         vel_msg.linear.y = vy_body

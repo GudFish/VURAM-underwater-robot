@@ -138,16 +138,6 @@
     <param name="belief_topic" value="/target_estimate/belief"/>
     <param name="bearing_topic" value="/target_acoustic_bearing"/>
     <param name="scene_candidate_topic" value="/forward_sonar/scene_candidates"/>
-    <param name="obstacle_topic" value="/forward_sonar/obstacles"/>
-    <param name="avoidance_enable" value="true"/>
-    <param name="avoidance_range" value="12.0"/>
-    <param name="avoidance_clearance" value="0.5"/>
-    <param name="avoidance_timeout" value="0.8"/>
-    <param name="avoidance_max_obstacles" value="8"/>
-    <param name="avoidance_max_obstacle_speed" value="0.2"/>
-    <param name="avoidance_brake_distance" value="3.0"/>
-    <param name="avoidance_blind_forward_scale" value="0.45"/>
-    <param name="avoidance_min_confidence" value="0.2"/>
     <param name="vel_topic" value="/target_velocity_xy"/>
     <param name="yaw_topic" value="/target_yaw"/>
     <param name="control_rate" value="5.0"/>
@@ -189,7 +179,6 @@
     <param name="w_du" value="0.6"/>
     <param name="w_dyaw" value="0.4"/>
     <param name="w_cte" value="2.5"/>
-    <param name="w_obstacle" value="10.0"/>
     <param name="sonar_fov_deg" value="$(arg sonar_fov_deg)"/>
     <param name="sonar_min_range" value="$(arg sonar_min_range)"/>
     <param name="sonar_max_range" value="$(arg sonar_range)"/>
@@ -233,9 +222,7 @@
     <param name="belief_topic" value="/target_estimate/belief"/>
     <param name="bearing_topic" value="/target_acoustic_bearing"/>
     <param name="scene_candidate_topic" value="/forward_sonar/scene_candidates"/>
-    <param name="obstacle_topic" value="/forward_sonar/obstacles"/>
-    <!-- 无声呐通道：关闭避障与场景分离 -->
-    <param name="avoidance_enable" value="false"/>
+    <!-- 无声呐通道：关闭场景分离 -->
     <param name="active_scene_enable" value="false"/>
     <param name="vel_topic" value="/target_velocity_xy"/>
     <param name="yaw_topic" value="/target_yaw"/>
@@ -279,7 +266,6 @@
     <param name="w_du" value="0.6"/>
     <param name="w_dyaw" value="0.4"/>
     <param name="w_cte" value="2.5"/>
-    <param name="w_obstacle" value="10.0"/>
     <!-- 声呐 FOV 软约束保留（仅作为运动学几何参考，无实际声呐量测） -->
     <param name="sonar_fov_deg" value="$(arg sonar_fov_deg)"/>
     <param name="sonar_min_range" value="$(arg sonar_min_range)"/>
