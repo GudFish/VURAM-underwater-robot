@@ -1,3 +1,9 @@
+# 基控制器
+
+基控制器由AUV_ctrl_6dof.launch统一启动，启动时需设置定位源，默认使用ardusub的定位源（需GPS），如需使用DVL，需要设置`use_dvl:=true odom_source:=dvl`
+
+此外，在实际飞控中，需设置`SYSID_MYGCS=1`以使用mavros的控制命令（如果需切换QGC控制，则设置`SYSID_MYGCS=255`）
+
 # 轨迹跟踪控制与数据采集
 
 策略控制和 PD 控制使用同一条固定水平 figure8，复用轨迹、可视化、控制保护和
