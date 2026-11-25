@@ -197,10 +197,11 @@ class SonarNode {
   }
   void publishMetadata(int gamma,double sound) {
     const auto& c=renderer_->config();std::ostringstream out;out<<std::setprecision(12);
-    out<<"{\"version\":1,\"backend\":\"raytrace\",\"device\":\"BHQ-750D\",\"calibrated\":false,"
+    out<<"{\"version\":1,\"backend\":\"raytrace\",\"device\":\"BHQ-750D\",\"calibrated\":false,\"metadata_scope\":\"static\","
        <<"\"n_beams\":"<<c.num_beams<<",\"n_ranges\":"<<c.num_ranges<<",\"range_resolution_m\":"<<c.range_resolution
        <<",\"range_m\":"<<c.max_range<<",\"min_range_m\":"<<c.min_range<<",\"frequency_hz\":"<<c.frequency_hz
        <<",\"cartesian_fov_deg\":"<<c.fov*180/fls::pi
+       <<",\"cartesian_width\":"<<c.width<<",\"cartesian_height\":"<<c.height
        <<",\"vertical_fov_deg\":"<<c.vertical_fov*180/fls::pi<<",\"angular_resolution_deg\":"<<c.angular_resolution*180/fls::pi
        <<",\"gamma_byte\":"<<gamma<<",\"gain_db\":"<<c.gain_db<<",\"gain_assist\":"<<(c.gain_assist?"true":"false")
        <<",\"noise_profile_range_m\":"<<c.noise_profile_range_m
@@ -244,11 +245,14 @@ class SonarNode {
     raw_pub_.publish(image(f.raw,f.rows,f.cols,"mono8",header));
     cart_pub_.publish(image(f.cartesian,c.height,c.width,"mono8",header));
     if(publish_debug_) {
-      debug_pub_["direct_raw"].publish(image(f.direct,f.rows,f.cols,"32FC1",header));
-      debug_pub_["wrt_raw"].publish(image(f.wrt,f.rows,f.cols,"32FC1",header));
-      debug_pub_["prt_raw"].publish(image(f.prt,f.rows,f.cols,"32FC1",header));
-      debug_pub_["instance_raw"].publish(image(f.instances,f.rows,f.cols,"16UC1",header));
-      debug_pub_["instance_image"].publish(image(f.cartesian_instances,c.height,c.width,"16UC1",header));
+      // Avoid allocating/copying multi-megabyte diagnostics with no consumers.
+      // Rendering, powers and instance truth are unchanged; a new subscriber
+      // receives the next frame through the same standard image interface.
+      if(debug_pub_["direct_raw"].getNumSubscribers())debug_pub_["direct_raw"].publish(image(f.direct,f.rows,f.cols,"32FC1",header));
+      if(debug_pub_["wrt_raw"].getNumSubscribers())debug_pub_["wrt_raw"].publish(image(f.wrt,f.rows,f.cols,"32FC1",header));
+      if(debug_pub_["prt_raw"].getNumSubscribers())debug_pub_["prt_raw"].publish(image(f.prt,f.rows,f.cols,"32FC1",header));
+      if(debug_pub_["instance_raw"].getNumSubscribers())debug_pub_["instance_raw"].publish(image(f.instances,f.rows,f.cols,"16UC1",header));
+      if(debug_pub_["instance_image"].getNumSubscribers())debug_pub_["instance_image"].publish(image(f.cartesian_instances,c.height,c.width,"16UC1",header));
     }
     if(have_robot_&&world_!=frame_) {
       geometry_msgs::TransformStamped tf;tf.header.stamp=stamp;tf.header.frame_id=world_;tf.child_frame_id=frame_;

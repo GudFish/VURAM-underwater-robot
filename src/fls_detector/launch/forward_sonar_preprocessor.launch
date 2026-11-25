@@ -1,0 +1,30 @@
+<?xml version="1.0"?>
+<launch>
+  <arg name="enabled" default="true"/>
+  <arg name="config_file" default="$(find fls_detector)/config/bhq750d_preprocess.yaml"/>
+  <!-- Only explicitly selected fallback geometry may replace missing metadata. -->
+  <arg name="geometry_file" default=""/>
+  <arg name="max_range" default="30.0"/>
+  <arg name="min_range" default="0.2"/>
+  <arg name="fov_deg" default="130.0"/>
+  <arg name="raw_image_topic" default="/forward_sonar/image_raw"/>
+  <arg name="metadata_topic" default="/forward_sonar/metadata"/>
+  <node if="$(arg enabled)" name="forward_sonar_preprocessor" pkg="fls_detector"
+        type="forward_sonar_preprocessor.py" output="screen">
+    <env name="OPENBLAS_NUM_THREADS" value="1"/>
+    <env name="OMP_NUM_THREADS" value="1"/>
+    <env name="MKL_NUM_THREADS" value="1"/>
+    <rosparam command="load" file="$(arg config_file)"/>
+    <param name="geometry_file" value="$(arg geometry_file)"/>
+    <param name="input_topic" value="$(arg raw_image_topic)"/>
+    <param name="metadata_topic" value="$(arg metadata_topic)"/>
+    <param name="processed_raw_topic" value="/forward_sonar/image_processed_raw"/>
+    <param name="processed_topic" value="/forward_sonar/image_processed"/>
+    <param name="processed_metadata_topic" value="/forward_sonar/metadata_processed"/>
+    <param name="max_range" value="$(arg max_range)"/>
+    <param name="min_range" value="$(arg min_range)"/>
+    <param name="fov_deg" value="$(arg fov_deg)"/>
+    <param name="output_width" value="512"/>
+    <param name="output_height" value="256"/>
+  </node>
+</launch>

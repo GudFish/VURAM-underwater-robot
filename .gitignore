@@ -41,6 +41,7 @@ dist/
 .codex/
 
 results/
+/outputs/sonar_preprocessing/
 # Policy model weights (binary, not tracked)
 /src/vuram_control/scripts/vuram_policy/models/
 

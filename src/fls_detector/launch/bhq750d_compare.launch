@@ -1,6 +1,9 @@
 <launch>
   <arg name="max_range" default="10.0"/>
   <arg name="backend" default="raytrace"/>
+  <arg name="input_mode" default="$(eval 'fan_legacy' if arg('backend') == 'legacy' else 'raw')"/>
+  <arg name="preprocess_config" default="$(find fls_detector)/config/bhq750d_preprocess.yaml"/>
+  <arg name="geometry_file" default=""/>
   <!-- Match the historical 10 m experiment's native 494 x 256 grid. -->
   <arg name="config_overlay" default="$(eval find('fls_detector') + '/config/bhq750d_historical_256.yaml' if float(arg('max_range')) == 10.0 else '')"/>
   <!-- Background only; distance-based profile works with every selected range. -->
@@ -18,6 +21,9 @@
     <arg name="random_seed" value="$(arg random_seed)"/>
   </include>
   <include file="$(find fls_detector)/launch/sonar_target_detector.launch">
+    <arg name="input_mode" value="$(arg input_mode)"/>
+    <arg name="preprocess_config" value="$(arg preprocess_config)"/>
+    <arg name="geometry_file" value="$(arg geometry_file)"/>
     <arg name="max_range" value="$(arg max_range)"/>
   </include>
 </launch>

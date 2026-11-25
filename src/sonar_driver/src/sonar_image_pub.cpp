@@ -507,9 +507,12 @@ void SonarImagePublisher::onNewReturnFire(BufferEntry* pEntry)
 
     std::ostringstream metadata;
     metadata << std::setprecision(12)
-             << "{\"version\":1,\"backend\":\"device\",\"device\":\"BHQ-750D\",\"ping_id\":" << pingId
+             << "{\"version\":1,\"backend\":\"device\",\"device\":\"BHQ-750D\",\"metadata_scope\":\"per_ping\",\"ping_id\":" << pingId
              << ",\"n_beams\":" << nBeams << ",\"n_ranges\":" << nRanges
              << ",\"stamp_sec\":" << cv_img.header.stamp.toSec()
+             << ",\"stamp_secs\":" << cv_img.header.stamp.sec << ",\"stamp_nsecs\":" << cv_img.header.stamp.nsec
+             << ",\"sequence_convention\":\"device_ping_id\",\"frame_id\":\"" << frame_id_ << "\""
+             << ",\"cartesian_width\":" << output_width_ << ",\"cartesian_height\":" << output_height_
              << ",\"range_resolution_m\":" << rangeResolution << ",\"range_m\":" << range_
              << ",\"min_range_m\":" << output_min_range_
              << ",\"cartesian_fov_deg\":" << (bearings.empty() ? 130.0 : (bearings.back() - bearings.front()) / 100.0)

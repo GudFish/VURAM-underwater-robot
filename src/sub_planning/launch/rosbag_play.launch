@@ -11,7 +11,7 @@
      roslaunch sub_planning rosbag_play.launch bag:=/tmp/其他目录/xxx.bag
      # 2 倍速回放
      roslaunch sub_planning rosbag_play.launch rate:=2 bag:=proposed_seed55_ts_xxx.bag
-     # 回放同时弹出前视声呐检测 debug 窗口（bag 需含 /forward_sonar/image）
+     # 从原始矩形图重建预处理与检测（历史bag显式传入采集几何）
      roslaunch sub_planning rosbag_play.launch bag:=proposed_seed55_ts_xxx.bag sonar_debug:=true
      # 回放同时把声呐 debug 图像录制为视频（默认 ~/video/{bag名}_sonar.avi）
      roslaunch sub_planning rosbag_play.launch bag:=proposed_seed55_ts_xxx.bag record_sonar_video:=true
@@ -29,12 +29,13 @@
      sonar_debug – 是否启动声呐检测 debug 窗口（默认 false；与
                   target_tracking_simulation.launch 的
                   forward_sonar_debug_window 相同，需 bag 由
-                  bag_images:=true 录制以包含 /forward_sonar/image）
+                  bag_images:=true 录制以包含 /forward_sonar/image_raw；
+                  无metadata的历史bag还需显式 sonar_geometry_file）
      record_sonar_video – 是否把声呐 debug 图像录制为视频（默认 false；
                   直接录制 bag 回放出的 /forward_sonar/debug_image，
                   与实验当时的检测叠加画面一致；bag 需含该话题。
-                  注意勿与 sonar_debug:=true 同开，否则检测器与 bag
-                  重复发布导致视频每帧重复两次）
+                  与 sonar_debug:=true 同开时录制重新计算的结果；
+                  旧检测及旧预处理输出会隔离到 /recorded/forward_sonar）
      sonar_video_file – 视频输出路径（默认 ~/video/{bag名}_sonar.avi）
      sonar_video_fps  – 视频帧率（默认 10×rate，视频与屏幕同速；
                         需要自然速度时覆盖 sonar_video_fps:=10）
@@ -50,6 +51,12 @@
   <arg name="loop" default="false"/>
   <arg name="clock" default="true"/>
   <arg name="sonar_debug" default="false"/>
+  <arg name="sonar_input_mode" default="raw"/>
+  <arg name="sonar_preprocess_config" default="$(find fls_detector)/config/bhq750d_preprocess.yaml"/>
+  <arg name="sonar_geometry_file" default=""/>
+  <arg name="sonar_range" default="30.0"/>
+  <arg name="sonar_min_range" default="0.2"/>
+  <arg name="sonar_fov_deg" default="130.0"/>
   <arg name="record_sonar_video" default="false"/>
   <!-- rviz_config: RViz 配置文件。默认使用俯视视角（正射投影）+ 预设窗口大小的
        ardusub_display_topdown.rviz；可改为 ardusub_display.rviz 恢复原视角 -->
@@ -91,17 +98,22 @@
   <node if="$(arg target_marker)" name="target_marker_republisher" pkg="sub_planning"
         type="target_marker_republisher.py" output="screen"/>
 
-  <!-- 声呐检测 debug 窗口（可选）：重放 /forward_sonar/image 并运行检测器，
-       弹出与 target_tracking_simulation.launch 相同的检测叠加窗口 -->
+  <!-- Recompute from raw by default. Missing historical SDK metadata requires
+       sonar_geometry_file:=.../bhq750d_historical_256_geometry.yaml explicitly;
+       fan_legacy is available for old bags containing only a Cartesian image. -->
   <include if="$(arg sonar_debug)" file="$(find fls_detector)/launch/sonar_target_detector.launch">
     <arg name="enabled" value="true"/>
     <arg name="debug_window" value="true"/>
+    <arg name="input_mode" value="$(arg sonar_input_mode)"/>
+    <arg name="preprocess_config" value="$(arg sonar_preprocess_config)"/>
+    <arg name="geometry_file" value="$(arg sonar_geometry_file)"/>
+    <arg name="max_range" value="$(arg sonar_range)"/>
+    <arg name="min_range" value="$(arg sonar_min_range)"/>
+    <arg name="fov_deg" value="$(arg sonar_fov_deg)"/>
   </include>
 
-  <!-- 声呐 debug 图像视频录制（可选）：直接录制 bag 回放出的 debug_image。
-       回放结束时 roslaunch 统一关闭本节点，视频自动落盘。
-       注意：与 sonar_debug:=true 同开时，检测器与 bag 会重复发布
-       /forward_sonar/debug_image，导致视频每帧重复两次 -->
+  <!-- Video-only replay keeps recorded frames unchanged. Recompute mode records
+       only the new detector output on the ordinary debug topic. -->
   <node if="$(arg record_sonar_video)" name="sonar_video_recorder" pkg="image_view" type="video_recorder"
         args="image:=$(arg sonar_video_topic)" output="screen">
     <param name="filename" value="$(arg sonar_video_file)"/>
@@ -109,5 +121,16 @@
   </node>
 
   <node pkg="rosbag" type="play" name="rosbag_play" output="screen" required="true"
-        args="$(arg bag_path) $(arg clock_flag) $(arg loop_flag) --rate $(arg rate)"/>
+        args="$(arg bag_path) $(arg clock_flag) $(arg loop_flag) --rate $(arg rate)">
+    <!-- Remap only during recomputation; original acquisition data stays intact. -->
+    <remap if="$(arg sonar_debug)" from="/forward_sonar/debug_image" to="/recorded/forward_sonar/debug_image"/>
+    <remap if="$(arg sonar_debug)" from="/forward_sonar/detection_debug" to="/recorded/forward_sonar/detection_debug"/>
+    <remap if="$(arg sonar_debug)" from="/forward_sonar/measurement" to="/recorded/forward_sonar/measurement"/>
+    <remap if="$(arg sonar_debug)" from="/forward_sonar/candidates" to="/recorded/forward_sonar/candidates"/>
+    <remap if="$(arg sonar_debug)" from="/forward_sonar/scene_candidates" to="/recorded/forward_sonar/scene_candidates"/>
+    <remap if="$(arg sonar_debug)" from="/forward_sonar/obstacles" to="/recorded/forward_sonar/obstacles"/>
+    <remap if="$(arg sonar_debug)" from="/forward_sonar/image_processed_raw" to="/recorded/forward_sonar/image_processed_raw"/>
+    <remap if="$(arg sonar_debug)" from="/forward_sonar/image_processed" to="/recorded/forward_sonar/image_processed"/>
+    <remap if="$(arg sonar_debug)" from="/forward_sonar/metadata_processed" to="/recorded/forward_sonar/metadata_processed"/>
+  </node>
 </launch>

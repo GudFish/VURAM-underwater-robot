@@ -2,6 +2,9 @@
 <launch>
   <arg name="sonar_backend" default="raytrace"/>
   <arg name="sonar_multipath" default="false"/>
+  <arg name="sonar_input_mode" default="$(eval 'fan_legacy' if arg('sonar_backend') == 'legacy' else 'raw')"/>
+  <arg name="sonar_preprocess_config" default="$(find fls_detector)/config/bhq750d_preprocess.yaml"/>
+  <arg name="sonar_geometry_file" default=""/>
   <!-- ==================== 传感器与显示开关 ==================== -->
   <!-- 这一组参数控制前视声呐仿真和图像窗口是否启用。 -->
   <arg name="forward_sonar" default="true"/>
@@ -39,6 +42,9 @@
 
   <!-- ==================== 声呐目标检测（可复用 launch） ==================== -->
   <include file="$(find fls_detector)/launch/sonar_target_detector.launch">
+    <arg name="input_mode" value="$(arg sonar_input_mode)"/>
+    <arg name="preprocess_config" value="$(arg sonar_preprocess_config)"/>
+    <arg name="geometry_file" value="$(arg sonar_geometry_file)"/>
     <arg name="enabled" value="$(arg forward_sonar)"/>
     <arg name="debug_window" value="$(arg forward_sonar_debug_window)"/>
   </include>

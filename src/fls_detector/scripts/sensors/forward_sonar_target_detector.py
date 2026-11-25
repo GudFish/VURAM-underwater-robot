@@ -8,6 +8,7 @@
 """
 import math
 import json
+import threading
 
 import numpy as np
 import rospy
@@ -15,8 +16,10 @@ from sensor_msgs.msg import Image
 from std_msgs.msg import Float32, Float32MultiArray, String
 try:
     from sensors.sonar_geometry import cartesian_mask
+    from sensors.sonar_frame_sync import SonarFrameSynchronizer
 except ImportError:
     from sonar_geometry import cartesian_mask
+    from sonar_frame_sync import SonarFrameSynchronizer
 
 try:
     import cv2
@@ -38,7 +41,13 @@ class ForwardSonarTargetDetector:
         """
         rospy.init_node('forward_sonar_target_detector', anonymous=True)
 
-        self.image_topic = rospy.get_param('~image_topic', '/forward_sonar/image')
+        self.input_preprocessed = rospy.get_param('~input_preprocessed', True)
+        self.image_topic = rospy.get_param(
+            '~image_topic', '/forward_sonar/image_processed' if self.input_preprocessed else '/forward_sonar/image')
+        self.metadata_topic = rospy.get_param(
+            '~metadata_topic', '/forward_sonar/metadata_processed' if self.input_preprocessed else '/forward_sonar/metadata')
+        self._frame_lock = threading.RLock()
+        self._frame_sync = SonarFrameSynchronizer(max_frames=5, max_age=0.5)
         self.bearing_topic = rospy.get_param('~bearing_topic', '/target_acoustic_bearing')
         self.measurement_topic = rospy.get_param('~measurement_topic', '/forward_sonar/measurement')
         self.candidate_topic = rospy.get_param('~candidate_topic', '/forward_sonar/candidates')
@@ -94,11 +103,16 @@ class ForwardSonarTargetDetector:
         self.use_region_detection = rospy.get_param('~use_region_detection', False)
         self.region_threshold_percentile = float(rospy.get_param('~region_threshold_percentile', 93.0))
         self.region_min_threshold = float(rospy.get_param('~region_min_threshold', 40.0))
-        self.region_min_blob_area = int(rospy.get_param('~region_min_blob_area', 300))
-        self.region_max_blob_area = int(rospy.get_param('~region_max_blob_area', 3000))
+        self.region_min_blob_area = int(rospy.get_param('~region_min_blob_area', 40))
+        self.region_max_blob_area = int(rospy.get_param('~region_max_blob_area', 600))
         self.region_max_range = float(rospy.get_param('~region_max_range', 25.0))
         self.region_morphology_size = int(rospy.get_param('~region_morphology_size', 3))
         self.region_near_gain = float(rospy.get_param('~region_near_gain', 1.0))
+        self.region_max_count = int(rospy.get_param('~region_max_count', 0))
+        self.region_reference_range_m = float(rospy.get_param('~region_reference_range_m', 10.0))
+        if (not math.isfinite(self.region_reference_range_m)
+                or 0 < self.region_reference_range_m <= 0.2):
+            raise ValueError('region_reference_range_m must be > 0.2 m or <= 0 to disable scaling')
 
         self.kernel = np.ones((3, 3), dtype=np.uint8)
         self.latest_bearing = None
@@ -108,16 +122,19 @@ class ForwardSonarTargetDetector:
             rospy.logerr('[ForwardSonarDetector] OpenCV python module is not available.')
             rospy.signal_shutdown('cv2 import failed')
             return
+        self.opencv_threads = max(1, int(rospy.get_param('~opencv_threads', 1)))
+        cv2.setNumThreads(self.opencv_threads)
 
-        self.bearing_sub = rospy.Subscriber(self.bearing_topic, Float32, self.bearing_cb, queue_size=10)
-        self.image_sub = rospy.Subscriber(self.image_topic, Image, self.image_cb, queue_size=1)
-        self.metadata_sub = rospy.Subscriber('/forward_sonar/metadata', String, self.metadata_cb, queue_size=1)
         self.measurement_pub = rospy.Publisher(self.measurement_topic, Float32MultiArray, queue_size=10)
         self.candidate_pub = rospy.Publisher(self.candidate_topic, Float32MultiArray, queue_size=10)
         self.scene_candidate_pub = rospy.Publisher(self.scene_candidate_topic, Float32MultiArray, queue_size=10)
         self.obstacle_pub = rospy.Publisher(self.obstacle_topic, Float32MultiArray, queue_size=10)
         self.debug_pub = rospy.Publisher(self.debug_topic, Float32MultiArray, queue_size=10)
         self.debug_image_pub = rospy.Publisher(self.debug_image_topic, Image, queue_size=2)
+        self.bearing_sub = rospy.Subscriber(self.bearing_topic, Float32, self.bearing_cb, queue_size=10)
+        self.image_sub = rospy.Subscriber(self.image_topic, Image, self.image_cb, queue_size=5,
+                                          buff_size=8*1024*1024, tcp_nodelay=True)
+        self.metadata_sub = rospy.Subscriber(self.metadata_topic, String, self.metadata_cb, queue_size=5, tcp_nodelay=True)
 
         rospy.loginfo(
             '[ForwardSonarDetector] image=%s bearing=%s candidates=%s scene_candidates=%s debug_image=%s',
@@ -129,20 +146,38 @@ class ForwardSonarTargetDetector:
         )
 
     def metadata_cb(self, msg):
-        """Use the native acquisition geometry instead of treating image width as beams."""
-        try:
-            data = json.loads(msg.data)
-            angles = data['beam_angles_deg']
-            maximum = float(data['range_m'])
-            minimum = float(data.get('min_range_m', self.min_range))
-            fov = float(data.get('cartesian_fov_deg', max(angles) - min(angles)))
-            if (len(angles) < 2 or not np.all(np.isfinite(angles))
-                    or not np.isfinite(maximum + minimum + fov)
-                    or maximum <= minimum or minimum < 0 or not 0 < fov < 180):
-                raise ValueError('invalid sonar geometry')
-            self.max_range, self.min_range, self.fov_deg = maximum, minimum, fov
-        except (ValueError, TypeError, KeyError):
-            rospy.logwarn_throttle(3.0, '[ForwardSonarDetector] ignoring invalid sonar metadata')
+        """A processed fan is detected only with the geometry for that frame."""
+        with self._frame_lock:
+            try:
+                data = json.loads(msg.data)
+                self._geometry_values(data)
+                if self.input_preprocessed:
+                    self._detect_pairs(self._frame_sync.add_metadata(data))
+                else:
+                    self.max_range, self.min_range, self.fov_deg = self._geometry_values(data)
+            except (ValueError, TypeError, KeyError, OverflowError) as exc:
+                rospy.logwarn_throttle(3.0, '[ForwardSonarDetector] ignoring invalid sonar metadata: %s', exc)
+
+    def _geometry_values(self, data):
+        angles = data['beam_angles_deg']
+        maximum = float(data['range_m'])
+        minimum = float(data.get('min_range_m', self.min_range))
+        fov = float(data.get('cartesian_fov_deg', max(angles) - min(angles)))
+        if (len(angles) < 2 or not np.all(np.isfinite(angles))
+                or not np.isfinite(maximum + minimum + fov)
+                or maximum <= minimum or minimum < 0 or not 0 < fov < 180
+                or not data.get('metric_geometry', True)):
+            raise ValueError('invalid or non-metric sonar geometry')
+        return maximum, minimum, fov
+
+    def _detect_pairs(self, pairs):
+        for image, metadata in pairs:
+            if (int(metadata.get('cartesian_height', image.height)) != image.height
+                    or int(metadata.get('cartesian_width', image.width)) != image.width):
+                rospy.logwarn_throttle(2., '[ForwardSonarDetector] fan dimensions differ from matched metadata')
+                continue
+            self.max_range, self.min_range, self.fov_deg = self._geometry_values(metadata)
+            self._detect_image(image)
 
     @staticmethod
     def wrap_pi(angle):
@@ -163,6 +198,16 @@ class ForwardSonarTargetDetector:
         self.latest_bearing_stamp = rospy.Time.now()
 
     def image_cb(self, msg):
+        with self._frame_lock:
+            if self.input_preprocessed:
+                before = self._frame_sync.dropped_images
+                self._detect_pairs(self._frame_sync.add_image(msg))
+                if self._frame_sync.dropped_images > before:
+                    rospy.logwarn_throttle(2., '[ForwardSonarDetector] dropping fan without matching geometry')
+            else:
+                self._detect_image(msg)
+
+    def _detect_image(self, msg):
         """
         功能：处理图像消息并执行检测或显示逻辑。
         输入：`msg` 为对应订阅话题的 ROS 消息；其余输入依赖当前对象缓存状态。
@@ -172,53 +217,16 @@ class ForwardSonarTargetDetector:
             rospy.logwarn_throttle(2.0, '[ForwardSonarDetector] unsupported encoding: %s', msg.encoding)
             return
 
-        image = np.frombuffer(msg.data, dtype=np.uint8).reshape((msg.height, msg.width))
-        bearing = self.valid_guidance_bearing(log_warnings=False)
-
-        image = self.preprocess_image(image)
-        blurred = cv2.GaussianBlur(image, (5, 5), 0)
-        footprint_mask = self.valid_mask(msg.height, msg.width)
-        valid_pixels = blurred[footprint_mask]
-        if valid_pixels.size == 0:
-            self.publish_debug_image(msg, image)
+        if msg.step < msg.width or len(msg.data) < msg.height * msg.step:
+            rospy.logwarn_throttle(2., '[ForwardSonarDetector] invalid image row stride or truncated data')
             return
-
-        global_threshold = max(
-            self.min_threshold,
-            float(np.percentile(valid_pixels, np.clip(self.threshold_percentile, 0.0, 100.0))),
-        )
-
-        raw_binary, threshold_map = self.build_detection_binary(blurred, footprint_mask, global_threshold)
-        boundary_binary = cv2.morphologyEx(raw_binary, cv2.MORPH_OPEN, self.kernel)
-        boundary_mask, suppressed = self.extract_boundary_mask(boundary_binary, msg.height, msg.width)
-        binary = np.array(raw_binary, copy=True)
-        if np.any(boundary_mask):
-            binary[boundary_mask] = 0
-        binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, self.kernel)
-        if np.any(boundary_mask):
-            binary[boundary_mask] = 0
-            binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, self.kernel)
-        else:
-            binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, self.kernel)
-
-        background_level = float(np.median(valid_pixels))
-        if self.use_region_detection:
-            scene_candidates = self.detect_regions(image, footprint_mask)
-            candidate_suppressed = []
-        else:
-            scene_candidates, candidate_suppressed = self.extract_candidates(
-                image, binary, threshold_map, background_level, None, self.max_scene_candidates
-            )
-        suppressed.extend(candidate_suppressed)
+        image = np.frombuffer(msg.data, dtype=np.uint8, count=msg.height*msg.step).reshape((msg.height, msg.step))[:, :msg.width]
+        bearing = self.valid_guidance_bearing(log_warnings=False)
+        candidates, scene_candidates, suppressed = self.detect_array(image, bearing=bearing)
+        image = self._last_detection_image
         if self.publish_scene_candidates:
             self.publish_candidates(scene_candidates, self.scene_candidate_pub)
-        obstacle_candidates = self.extract_obstacle_candidates(
-            image, binary, threshold_map, background_level
-        )
-        self.publish_obstacles(obstacle_candidates)
-
-        # 区域检测与斑点检测均做声学方位门控（无有效方位时退化为全量候选）
-        candidates = self.filter_candidates_for_pdaf(scene_candidates, bearing)
+        self.publish_obstacles(self._last_obstacle_candidates)
         self.publish_debug_image(msg, image, candidates, bearing, suppressed, scene_candidates)
 
         if not candidates:
@@ -247,12 +255,55 @@ class ForwardSonarTargetDetector:
         ]
         self.debug_pub.publish(debug_msg)
 
+    def detect_array(self, image, extra_mask=None, bearing=None):
+        """Shared online/offline fan detection; no ROS messages or publishing."""
+        if image.dtype != np.uint8 or image.ndim != 2:
+            raise ValueError('detector requires a mono8 fan array')
+        image = self.preprocess_image(image)
+        self._last_detection_image = image
+        self._last_obstacle_candidates = []
+        height, width = image.shape
+        blurred = image if getattr(self, 'input_preprocessed', False) else cv2.GaussianBlur(image, (5, 5), 0)
+        footprint_mask = self.valid_mask(height, width)
+        if extra_mask is not None:
+            if extra_mask.shape != image.shape:
+                raise ValueError('fan mask shape differs from image')
+            footprint_mask &= np.asarray(extra_mask, dtype=bool)
+        valid_pixels = blurred[footprint_mask]
+        if valid_pixels.size == 0:
+            return [], [], []
+        global_threshold = max(self.min_threshold, float(np.percentile(
+            valid_pixels, np.clip(self.threshold_percentile, 0., 100.))))
+        raw_binary, threshold_map = self.build_detection_binary(blurred, footprint_mask, global_threshold)
+        boundary_binary = cv2.morphologyEx(raw_binary, cv2.MORPH_OPEN, self.kernel)
+        boundary_mask, suppressed = self.extract_boundary_mask(boundary_binary, height, width)
+        binary = raw_binary.copy()
+        binary[boundary_mask] = 0
+        binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, self.kernel)
+        binary[boundary_mask] = 0
+        binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, self.kernel)
+        background_level = float(np.median(valid_pixels))
+        if self.use_region_detection:
+            scene_candidates = self.detect_regions(image, footprint_mask)
+            limit = getattr(self, 'region_max_count', 0)
+            if limit > 0:
+                scene_candidates = scene_candidates[:limit]
+        else:
+            scene_candidates, candidate_suppressed = self.extract_candidates(
+                image, binary, threshold_map, background_level, None, self.max_scene_candidates)
+            suppressed.extend(candidate_suppressed)
+        self._last_obstacle_candidates = self.extract_obstacle_candidates(image, binary, threshold_map, background_level)
+        candidates = self.filter_candidates_for_pdaf(scene_candidates, bearing)
+        return candidates, scene_candidates, suppressed
+
     def preprocess_image(self, image):
         """
         功能：检测前的可选预处理——去噪与去等距弧形条带（参数默认关闭时原样返回）。
         输入：`image` 为单通道声呐图像（第 0 行为最远距离的节点坐标系）。
         输出：返回预处理后的图像。
         """
+        if getattr(self, 'input_preprocessed', False):
+            return image
         processed = image
         if self.denoise_method == 'median':
             processed = cv2.medianBlur(processed, 3)
@@ -308,6 +359,41 @@ class ForwardSonarTargetDetector:
         result = image.astype(np.float32) - bg_map
         return np.clip(result, 0.0, 255.0).astype(np.uint8)
 
+    def effective_region_parameters(self, height, width):
+        """Return (minimum area, maximum area, (kernel width, kernel height)).
+
+        Region pixel parameters refer to a 512x256, 130 degree fan with 0.2 m
+        minimum range at the reference range (10 m by default). Keep their
+        physical area/length when changing display sampling. This does not add
+        pixels or enlarge a thin return. Legacy and non-metric previews retain
+        their original fixed-pixel behavior; a nonpositive reference opts out.
+        """
+        minimum, maximum = int(self.region_min_blob_area), int(self.region_max_blob_area)
+        size = max(1, int(getattr(self, 'region_morphology_size', 3))) | 1
+        reference = float(getattr(self, 'region_reference_range_m', 10.0))
+        if (not getattr(self, 'input_preprocessed', False)
+                or not getattr(self, 'metric_geometry', True) or reference <= 0):
+            return minimum, maximum, (size, size)
+        if not math.isfinite(reference) or reference <= .2:
+            raise ValueError('invalid region reference geometry')
+        # Explicit reference display geometry; the current grid may be anisotropic.
+        reference_dx = 2 * reference * math.sin(math.radians(65.0)) / 511
+        reference_dy = (reference-.2) / 255
+        current_dx = 2 * self.max_range * math.sin(math.radians(self.fov_deg)/2) / max(width-1, 1)
+        current_dy = (self.max_range-self.min_range) / max(height-1, 1)
+        if min(current_dx, current_dy) <= 0:
+            raise ValueError('invalid region display geometry')
+        area_scale = reference_dx * reference_dy / (current_dx * current_dy)
+        minimum = max(1, int(math.ceil(minimum*area_scale-1e-10)))
+        if maximum > 0:
+            maximum = max(1, int(math.ceil(maximum*area_scale-1e-10)))
+        radius = (size-1) // 2
+        # Floor the physical radius: a subpixel radius must not become a 3-pixel
+        # opening that deletes a genuinely resolved one-row acoustic return.
+        radius_x = min(max(width-1, 0)//2, int(math.floor(radius*reference_dx/current_dx+1e-10)))
+        radius_y = min(max(height-1, 0)//2, int(math.floor(radius*reference_dy/current_dy+1e-10)))
+        return minimum, maximum, (2*radius_x+1, 2*radius_y+1)
+
     def detect_regions(self, image, footprint_mask):
         """
         功能：区域级检测——全局阈值 + 连通域提取整片亮区（离线批量工具同款）。
@@ -316,7 +402,7 @@ class ForwardSonarTargetDetector:
               按权重降序：权重 = 区域平均亮度 * (1 + near_gain * (1 - 量程/最大量程))。
         """
         height, width = image.shape[:2]
-        blurred = cv2.GaussianBlur(image, (5, 5), 0)
+        blurred = image if getattr(self, 'input_preprocessed', False) else cv2.GaussianBlur(image, (5, 5), 0)
         valid_pixels = blurred[footprint_mask]
         if valid_pixels.size == 0:
             return []
@@ -327,8 +413,8 @@ class ForwardSonarTargetDetector:
         )
         binary = np.zeros_like(blurred, dtype=np.uint8)
         binary[(blurred >= threshold) & footprint_mask] = 255
-        size = max(1, int(getattr(self, 'region_morphology_size', 3))) | 1
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+        minimum_area, maximum_area, kernel_shape = self.effective_region_parameters(height, width)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, kernel_shape)
         binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel)
         binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
 
@@ -337,9 +423,9 @@ class ForwardSonarTargetDetector:
         regions = []
         for label_idx in range(1, num_labels):
             area = int(stats[label_idx, cv2.CC_STAT_AREA])
-            if area < self.region_min_blob_area:
+            if area < minimum_area:
                 continue
-            if self.region_max_blob_area > 0 and area > self.region_max_blob_area:
+            if maximum_area > 0 and area > maximum_area:
                 continue
 
             component_mask = labels == label_idx
@@ -350,8 +436,8 @@ class ForwardSonarTargetDetector:
                 int(stats[label_idx, cv2.CC_STAT_HEIGHT]),
             )
             shape = self.component_shape_metrics(component_mask, bbox, area, height, width)
-            pixels = image[component_mask].astype(np.float32)
-            rows, cols = np.nonzero(component_mask)
+            rows, cols = self.component_coordinates(component_mask, bbox)
+            pixels = image[rows, cols].astype(np.float32)
             weights = pixels + 1.0e-3
             weight_sum = float(np.sum(weights))
             row = float(np.dot(rows.astype(np.float32), weights) / max(weight_sum, 1.0e-6))
@@ -531,13 +617,14 @@ class ForwardSonarTargetDetector:
                 suppressed.append({'bbox': bbox, 'area': area, 'shape': shape, 'reason': 'near_noise'})
                 continue
 
-            pixels = image[component_mask].astype(np.float32)
+            rows, cols = self.component_coordinates(component_mask, bbox)
+            pixels = image[rows, cols].astype(np.float32)
             intensity_sum = float(np.sum(pixels))
             if intensity_sum <= 0.0:
                 continue
             mean_intensity = intensity_sum / max(area, 1)
             peak_intensity = float(np.max(pixels))
-            local_threshold = float(np.median(threshold_map[component_mask]))
+            local_threshold = float(np.median(threshold_map[rows, cols]))
             mean_contrast = mean_intensity - background_level
             excess_score = float(
                 np.sum(np.maximum(pixels - background_level, 0.0)) / max(area * 255.0, 1.0)
@@ -549,7 +636,6 @@ class ForwardSonarTargetDetector:
             if excess_score < self.min_excess_score:
                 continue
 
-            rows, cols = np.nonzero(component_mask)
             weights = pixels + 1.0e-3
             weight_sum = float(np.sum(weights))
             row = float(np.dot(rows.astype(np.float32), weights) / max(weight_sum, 1.0e-6))
@@ -638,6 +724,13 @@ class ForwardSonarTargetDetector:
         )
         return filtered[:max(self.max_candidates, 1)]
 
+    @staticmethod
+    def component_coordinates(component_mask, bbox):
+        """Locate a component inside its known bounds instead of scanning a frame."""
+        x, y, width, height = bbox
+        rows, cols = np.nonzero(component_mask[y:y+height, x:x+width])
+        return rows+y, cols+x
+
     def component_shape_metrics(self, component_mask, bbox, area, height, width):
         """
         功能：计算连通域的形状度量指标。
@@ -659,7 +752,7 @@ class ForwardSonarTargetDetector:
         long_axis = float(max(w, h))
         fill_ratio = float(area) / max(float(w * h), 1.0)
         perimeter_area_ratio = perimeter / max(float(area), 1.0)
-        physical = self.component_physical_extent(component_mask, height, width)
+        physical = self.component_physical_extent(component_mask, height, width, bbox)
         return {
             'bbox_aspect': float(bbox_aspect),
             'rect_aspect': float(rect_aspect),
@@ -672,13 +765,14 @@ class ForwardSonarTargetDetector:
             'min_range_m': physical['min_range_m'],
         }
 
-    def component_physical_extent(self, component_mask, height, width):
+    def component_physical_extent(self, component_mask, height, width, bbox=None):
         """
         功能：估计连通域在物理空间中的尺度范围。
         输入：`component_mask`、`height`、`width` 为该函数执行所需的输入参数。
         输出：返回与该功能对应的计算结果。
         """
-        rows, cols = np.nonzero(component_mask)
+        rows, cols = (np.nonzero(component_mask) if bbox is None
+                      else self.component_coordinates(component_mask, bbox))
         if rows.size == 0:
             return {'length_m': 0.0, 'range_span_m': 0.0, 'lateral_span_m': 0.0, 'min_range_m': 0.0}
 
@@ -879,7 +973,12 @@ class ForwardSonarTargetDetector:
         输入：`height`、`width` 为该函数执行所需的输入参数。
         输出：返回布尔值或状态判定结果。
         """
-        return cartesian_mask(height, width, self.min_range, self.max_range, self.fov_deg)
+        key = (height, width, self.min_range, self.max_range, self.fov_deg)
+        if getattr(self, '_valid_mask_key', None) != key:
+            self._valid_mask_cache = cartesian_mask(height, width, self.min_range, self.max_range, self.fov_deg)
+            self._valid_mask_key = key
+        # Callers may intersect with frame-specific masks in place.
+        return self._valid_mask_cache.copy()
 
     def max_lateral_span(self):
         """

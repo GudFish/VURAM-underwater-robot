@@ -1,50 +1,35 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""
-功能：离线批量对 AUV_sonar_images/<frame>/fan_output/ 下的扇形声呐图像
-     复用 forward_sonar_target_detector.py 的检测流程进行目标检测，
-     将潜在目标画框标注后保存到 <frame>/detect_output/ 中。
+"""Offline native range/beam preprocessing, fan previews and shared detections.
 
-用法：
-    python3 batch_sonar_image_detector.py <frame路径> [--region] [--range-norm]
-示例：
-    python3 batch_sonar_image_detector.py ~/AUV_sonar_images/frame3 --region --range-norm
-    python3 batch_sonar_image_detector.py ~/AUV_sonar_images/frame_test --region --range-norm
-    python3 batch_sonar_image_detector.py <frame路径> --region --threshold-percentile 95
-输出：
-    <frame>/detect_output/sonar_<序号>_det.png       （检测标注图）
-    <frame>/denoised_output/sonar_<序号>_den.png    （滤波后未标注图）
-
-说明：
-    1. fan_output 中的扇形图原点位于顶部中心（近距在上），而检测器约定
-       第 0 行为最远距离，因此处理前将图像上下翻转，标注后翻回原方向保存。
-    2. 检测参数与 launch/sonar_target_detector.launch 中保持一致（DETECTOR_PARAMS）。
-    3. 标注画法复刻检测器 publish_debug_image：绿框为最终候选（白色十字为
-       加权质心）、青框为仅场景候选、红框为被抑制的边界/近场噪声区域。
-    4. --region 区域模式：检测器参数在高百分位阈值下只会框出目标上的小亮斑，
-       区域模式改用全局阈值 + 连通域提取整片亮区画大框；质心量程超过
-       max_region_range（默认 25 m）的远处大亮带不画框；面积只用于剔除
-       过小/过大的极端区域（min_blob_area=300 / max_blob_area=3000），
-       不参与排序；区域按权重排序，权重 = 区域平均亮度 *
-       (1 + near_gain * (1 - 量程/最大量程))，亮斑越强、距离原点越近权重越高，
-       配合 --max-regions 可只保留最靠前的中近距离目标。
-    5. 检测前默认做中值去噪（--denoise 可选 none/median/gaussian/bilateral），
-       保存的标注图基于去噪后的图像；--range-norm 可进一步去除等距弧形
-       噪声条带（按距离环估计背景亮度并相减）。
-    6. 无需 ROS 运行环境；检测器模块中的 rospy/消息导入在无 ROS 时由桩模块代替。
+Default input is the original sonar_*.jpg images or a bag's image_raw topic.
+Unknown geometry produces normalized previews and pixel boxes only. Legacy
+fan_output processing remains available explicitly with --input-mode fan_legacy.
+All derived files default to workspace outputs/sonar_preprocessing/<source>.
 """
 
 import argparse
 import importlib.util
-import math
 import os
+from pathlib import Path
 import re
 import sys
 import types
 
 import cv2
 import numpy as np
+
+try:
+    from sensors.sonar_preprocessing import DEFAULT_CONFIG, ScanConverter, native_valid_mask, process_raw
+    from sensors.sonar_batch_io import (image_statistics, iter_bag_frames, iter_native_images,
+        load_geometry_file, load_yaml_mapping, native_image_paths, OutputPreflight,
+        preview_detections, resolve_geometry, source_image_paths, write_json)
+except ImportError:
+    from sonar_preprocessing import DEFAULT_CONFIG, ScanConverter, native_valid_mask, process_raw
+    from sonar_batch_io import (image_statistics, iter_bag_frames, iter_native_images,
+        load_geometry_file, load_yaml_mapping, native_image_paths, OutputPreflight,
+        preview_detections, resolve_geometry, source_image_paths, write_json)
 
 # 与 launch/sonar_target_detector.launch 保持一致的检测参数（离线复现）
 DETECTOR_PARAMS = {
@@ -85,6 +70,23 @@ DETECTOR_PARAMS = {
     'max_blob_area': 3000,
     # 区域模式：近处优先增益，权重 = 区域平均亮度 * (1 + near_gain * (1 - 量程/最大量程))
     'near_gain': 1.0,
+    'input_preprocessed': True,
+    'denoise_method': 'none',
+    'range_norm_enabled': False,
+    'range_norm_smooth': 15,
+    'use_region_detection': False,
+    'region_threshold_percentile': 93.0,
+    'region_min_threshold': 40.0,
+    'region_min_blob_area': 40,
+    'region_max_blob_area': 600,
+    'region_max_range': 25.0,
+    'region_morphology_size': 3,
+    'region_near_gain': 1.0,
+    'region_max_count': 0,
+    'max_obstacles': 8,
+    'obstacle_min_score': 0.04,
+    'obstacle_min_radius': 0.20,
+    'obstacle_max_range': 12.0,
 }
 
 
@@ -169,46 +171,8 @@ def make_offline_detector(params=None):
 
 
 def detect_image(detector, image, extra_mask=None):
-    """
-    功能：复现 ForwardSonarTargetDetector.image_cb 的检测流程（无方位引导分支）。
-    输入：`detector` 为检测器实例，`image` 为单通道声呐图像，
-          `extra_mask` 为可选附加有效区域掩膜（如扇形 alpha 掩膜）。
-    输出：返回 (pdaf 候选, 场景候选, 被抑制区域) 三元组。
-    """
-    height, width = image.shape[:2]
-    blurred = cv2.GaussianBlur(image, (5, 5), 0)
-    footprint_mask = detector.valid_mask(height, width)
-    if extra_mask is not None:
-        footprint_mask = footprint_mask & extra_mask
-    valid_pixels = blurred[footprint_mask]
-    if valid_pixels.size == 0:
-        return [], [], []
-
-    global_threshold = max(
-        detector.min_threshold,
-        float(np.percentile(valid_pixels, np.clip(detector.threshold_percentile, 0.0, 100.0))),
-    )
-
-    raw_binary, threshold_map = detector.build_detection_binary(blurred, footprint_mask, global_threshold)
-    boundary_binary = cv2.morphologyEx(raw_binary, cv2.MORPH_OPEN, detector.kernel)
-    boundary_mask, suppressed = detector.extract_boundary_mask(boundary_binary, height, width)
-    binary = np.array(raw_binary, copy=True)
-    if np.any(boundary_mask):
-        binary[boundary_mask] = 0
-    binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, detector.kernel)
-    if np.any(boundary_mask):
-        binary[boundary_mask] = 0
-        binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, detector.kernel)
-    else:
-        binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, detector.kernel)
-
-    background_level = float(np.median(valid_pixels))
-    scene_candidates, candidate_suppressed = detector.extract_candidates(
-        image, binary, threshold_map, background_level, None, detector.max_scene_candidates
-    )
-    suppressed.extend(candidate_suppressed)
-    candidates = detector.filter_candidates_for_pdaf(scene_candidates, None)
-    return candidates, scene_candidates, suppressed
+    """Use the exact array entry point called by the online detector."""
+    return detector.detect_array(image, extra_mask=extra_mask, bearing=None)
 
 
 def annotate_image(image, candidates, scene_candidates, suppressed):
@@ -343,93 +307,11 @@ def remove_range_arcs(image, mask=None, smooth=15):
 
 
 def detect_regions(detector, image, extra_mask=None):
-    """
-    功能：区域级检测——用全局阈值提取整片连通亮区（供“目标是一片区域”场景画大框）。
-    输入：`detector` 为检测器实例，`image` 为单通道声呐图像，
-          `extra_mask` 为可选附加有效区域掩膜（如扇形 alpha 掩膜）。
-    输出：返回区域列表，每项含 bbox、质心、物理量测与形状度量；
-          质心量程超过 detector.max_region_range 的远处大亮带被剔除；
-          面积只用于剔除过小/过大的极端区域（min_blob_area/max_blob_area）；
-          按权重降序排列，权重 = 区域平均亮度 * (1 + near_gain * (1 - 量程/最大量程))，
-          即亮斑越强、距离原点越近，权重越高。
-    """
-    height, width = image.shape[:2]
-    blurred = cv2.GaussianBlur(image, (5, 5), 0)
-    footprint_mask = detector.valid_mask(height, width)
+    """Compatibility wrapper around the online region implementation."""
+    footprint = detector.valid_mask(*image.shape[:2])
     if extra_mask is not None:
-        footprint_mask = footprint_mask & extra_mask
-    valid_pixels = blurred[footprint_mask]
-    if valid_pixels.size == 0:
-        return []
-
-    background_level = float(np.median(valid_pixels))
-    threshold = max(
-        detector.min_threshold,
-        float(np.percentile(valid_pixels, np.clip(detector.threshold_percentile, 0.0, 100.0))),
-    )
-    binary = np.zeros_like(blurred, dtype=np.uint8)
-    binary[(blurred >= threshold) & footprint_mask] = 255
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel)
-    binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
-
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
-    regions = []
-    max_blob_area = getattr(detector, 'max_blob_area', 0)
-    for label_idx in range(1, num_labels):
-        area = int(stats[label_idx, cv2.CC_STAT_AREA])
-        if area < detector.min_blob_area:
-            continue
-        if max_blob_area > 0 and area > max_blob_area:
-            continue
-        component_mask = labels == label_idx
-        bbox = (
-            int(stats[label_idx, cv2.CC_STAT_LEFT]),
-            int(stats[label_idx, cv2.CC_STAT_TOP]),
-            int(stats[label_idx, cv2.CC_STAT_WIDTH]),
-            int(stats[label_idx, cv2.CC_STAT_HEIGHT]),
-        )
-        shape = detector.component_shape_metrics(component_mask, bbox, area, height, width)
-        pixels = image[component_mask].astype(np.float32)
-        rows, cols = np.nonzero(component_mask)
-        weights = pixels + 1.0e-3
-        weight_sum = float(np.sum(weights))
-        row = float(np.dot(rows.astype(np.float32), weights) / max(weight_sum, 1.0e-6))
-        col = float(np.dot(cols.astype(np.float32), weights) / max(weight_sum, 1.0e-6))
-        measurement = detector.row_col_to_measurement(row, col, height, width)
-        max_region_range = getattr(detector, 'max_region_range', 0.0)
-        if max_region_range > 0.0 and measurement['range'] > max_region_range:
-            continue
-        mean_intensity = float(np.mean(pixels))
-        near_gain = max(getattr(detector, 'near_gain', 1.0), 0.0)
-        near_weight = 1.0 + near_gain * max(
-            0.0, 1.0 - measurement['range'] / max(detector.max_range, 1.0e-6))
-        weight = mean_intensity * float(near_weight)
-        score = float(np.clip(weight / max(255.0 * (1.0 + near_gain), 1.0e-6), 0.0, 1.0))
-        mean_contrast = mean_intensity - background_level
-        uncertainty = detector.estimate_candidate_uncertainty(
-            score, max(mean_contrast, 0.0), -1.0)
-        regions.append({
-            'label': int(label_idx),
-            'area': area,
-            'bbox': bbox,
-            'row': row,
-            'col': col,
-            'range': measurement['range'],
-            'bearing': measurement['bearing'],
-            'forward': measurement['forward'],
-            'lateral': measurement['lateral'],
-            'mean_intensity': mean_intensity,
-            'peak_intensity': float(np.max(pixels)),
-            'shape': shape,
-            'near_weight': float(near_weight),
-            'weight': weight,
-            'score': score,
-            'mean_contrast': float(mean_contrast),
-            'uncertainty': uncertainty,
-        })
-    regions.sort(key=lambda item: item['weight'], reverse=True)
-    return regions
+        footprint &= extra_mask
+    return detector.detect_regions(image, footprint)
 
 
 def annotate_regions(image, regions):
@@ -449,152 +331,310 @@ def annotate_regions(image, regions):
     return debug
 
 
-def main():
-    """
-    功能：解析命令行参数并执行批量检测标注。
-    输入：依赖命令行参数。
-    输出：返回进程退出码。
-    """
-    parser = argparse.ArgumentParser(description='离线批量声呐图像目标检测与画框标注')
-    parser.add_argument('path', help='frame 目录（包含 fan_output/）或直接指向图像目录')
-    parser.add_argument('--fan-dir', default='fan_output', help='扇形图像子目录名（默认 fan_output）')
-    parser.add_argument('--output-dir', default=None, help='输出目录（默认 <frame>/detect_output）')
-    parser.add_argument('--ext', nargs='+', default=('png', 'jpg', 'jpeg'), help='处理的图像扩展名')
-    parser.add_argument('--max-images', type=int, default=0, help='最多处理张数（0 表示全部）')
-    parser.add_argument('--show', action='store_true', help='逐帧弹出标注结果窗口')
-    parser.add_argument('--region', action='store_true',
-                        help='区域模式：按整片连通亮区画大框（默认只框检测器候选小斑块）')
-    parser.add_argument('--threshold-percentile', type=float, default=None,
-                        help='区域模式的全局阈值百分位（默认 93.0）')
-    parser.add_argument('--min-threshold', type=float, default=None,
-                        help='区域模式的绝对阈值下限（默认 40.0）')
-    parser.add_argument('--min-blob-area', type=int, default=None,
-                        help='区域模式的最小连通域面积，剔除小斑点（默认 300）')
-    parser.add_argument('--max-blob-area', type=int, default=None,
-                        help='区域模式的最大连通域面积，剔除过大区域（默认 3000，<=0 不限制）')
-    parser.add_argument('--max-region-range', type=float, default=None,
-                        help='区域模式的质心最大量程，超过视为远处大亮带不画框（默认 25.0 m，<=0 不限制）')
-    parser.add_argument('--near-gain', type=float, default=None,
-                        help='区域模式近处优先增益，权重=亮度*(1+增益*(1-量程/最大量程))（默认 1.0）')
-    parser.add_argument('--max-regions', type=int, default=0,
-                        help='区域模式最多保留的区域数，按近处优先权重取前 N（0 表示全部）')
-    parser.add_argument('--denoise', choices=('none', 'median', 'gaussian', 'bilateral'),
-                        default='median', help='检测前的去噪预处理方法（默认 median）')
-    parser.add_argument('--range-norm', action='store_true',
-                        help='去除等距弧形噪声条带：按距离环估计背景亮度并相减')
-    parser.add_argument('--range-norm-smooth', type=int, default=15,
-                        help='距离环背景剖面的平滑窗口（px，默认 15）')
-    args = parser.parse_args()
+def _package_config(name):
+    source = Path(__file__).resolve().parents[2] / 'config' / name
+    if source.is_file():
+        return source
+    try:
+        import rospkg
+    except ImportError:
+        return source
+    try:
+        return Path(rospkg.RosPack().get_path('fls_detector')) / 'config' / name
+    except rospkg.ResourceNotFound:
+        return source
 
-    path = os.path.abspath(os.path.expanduser(args.path))
-    fan_sub = os.path.join(path, args.fan_dir)
-    input_dir = fan_sub if os.path.isdir(fan_sub) else path
-    output_dir = args.output_dir or os.path.join(os.path.dirname(input_dir), 'detect_output')
-    os.makedirs(output_dir, exist_ok=True)
-    denoised_dir = os.path.join(os.path.dirname(input_dir), 'denoised_output')
-    os.makedirs(denoised_dir, exist_ok=True)
 
-    extensions = tuple('.' + ext.lower() for ext in args.ext)
-    files = [name for name in os.listdir(input_dir) if name.lower().endswith(extensions)]
-    files.sort(key=natural_key)
-    if not files:
-        print('[batch_sonar] 未在 {0} 中找到图像文件'.format(input_dir))
-        return 1
-    if args.max_images > 0:
-        files = files[:args.max_images]
+def _workspace_root():
+    for parent in Path(__file__).resolve().parents:
+        if (parent / '.catkin_workspace').exists() or (parent / 'src' / 'fls_detector').is_dir():
+            return parent
+    return Path.cwd()
 
-    params = {}
-    if args.region:
-        params.setdefault('threshold_percentile', 93.0)
-        params.setdefault('min_threshold', 40.0)
-        params.setdefault('min_blob_area', 300)
-    if args.threshold_percentile is not None:
-        params['threshold_percentile'] = args.threshold_percentile
-    if args.min_threshold is not None:
-        params['min_threshold'] = args.min_threshold
-    if args.min_blob_area is not None:
-        params['min_blob_area'] = args.min_blob_area
-    if args.max_blob_area is not None:
-        params['max_blob_area'] = args.max_blob_area
-    if args.max_region_range is not None:
-        params['max_region_range'] = args.max_region_range
-    if args.near_gain is not None:
-        params['near_gain'] = args.near_gain
+
+def build_argument_parser():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('path', help='native image directory/image or ROS bag; legacy fan directory only with --input-mode fan_legacy')
+    parser.add_argument('--input-mode', choices=('raw', 'fan_legacy'), default='raw')
+    parser.add_argument('--preprocess-config', '--preprocess-config-file', dest='preprocess_config',
+                        default=str(_package_config('bhq750d_preprocess.yaml')),
+                        help='same native preprocessing YAML used online; explicit CLI controls override it')
+    parser.add_argument('--geometry-file', help='explicit SDK or historical approximation geometry JSON/YAML; bag metadata takes priority')
+    parser.add_argument('--raw-topic', default='/forward_sonar/image_raw')
+    parser.add_argument('--metadata-topic', default='/forward_sonar/metadata')
+    parser.add_argument('--cartesian-width', type=int, default=512, help='fan preview width if geometry does not specify one')
+    parser.add_argument('--cartesian-height', type=int, default=256, help='fan preview height if geometry does not specify one')
+    parser.add_argument('--preview-fov-deg', type=float, default=130.0, help='uncalibrated preview aperture only')
+    parser.add_argument('--fan-dir', default='fan_output', help='fan_legacy input subdirectory')
+    parser.add_argument('--output-dir', help='derived output root; default workspace outputs/sonar_preprocessing/<source>')
+    parser.add_argument('--ext', nargs='+', help='source extensions; raw defaults jpg/jpeg, legacy png/jpg/jpeg; raw directories require sonar_<number> names')
+    parser.add_argument('--max-images', type=int, default=0, help='maximum input frames, 0 means all')
+    parser.add_argument('--start-index', type=int, default=0, help='skip this many input frames before selecting outputs')
+    parser.add_argument('--start-time', type=float, default=0.0, help='bag only: seconds after the first raw Image record')
+    parser.add_argument('--show', action='store_true')
+    region = parser.add_mutually_exclusive_group()
+    region.add_argument('--region', action='store_true', dest='region', default=None, help='use the shared online region detector (raw default)')
+    region.add_argument('--no-region', action='store_false', dest='region', help='use the shared small-blob detector (fan_legacy default)')
+    parser.add_argument('--threshold-percentile', type=float)
+    parser.add_argument('--min-threshold', type=float)
+    parser.add_argument('--min-blob-area', type=int)
+    parser.add_argument('--max-blob-area', type=int)
+    parser.add_argument('--max-region-range', type=float, help='metric region range limit; disabled for uncalibrated preview')
+    parser.add_argument('--near-gain', type=float, help='region proximity weighting; disabled for uncalibrated preview')
+    parser.add_argument('--max-regions', type=int, default=0)
+    parser.add_argument('--denoise', choices=('none', 'median', 'gaussian', 'bilateral'), default=None,
+                        help='raw supports none/median; gaussian/bilateral retained for fan_legacy')
+    parser.add_argument('--no-preprocess', action='store_true', default=None, help='disable native preprocessing for an explicit baseline')
+    parser.add_argument('--no-row-background', action='store_true', default=None, help='disable native per-range row-median subtraction')
+    parser.add_argument('--row-background-alpha', type=float)
+    parser.add_argument('--range-norm', action='store_true', help='legacy ring normalization; raw already defaults to unsmoothed row-median subtraction')
+    parser.add_argument('--range-norm-smooth', type=int, default=15, help='fan_legacy ring smoothing only; raw never smooths the row background')
+    return parser
+
+
+def detector_parameters(args, geometry, legacy=False):
+    params = {'input_preprocessed': not legacy, 'use_region_detection': args.region,
+              'metric_geometry': geometry['metric_geometry'],
+              'region_max_count': args.max_regions,
+              'region_morphology_size': 5 if legacy else 3,
+              'region_min_blob_area': 300 if legacy else 40,
+              'region_max_blob_area': 3000 if legacy else 600,
+              'fov_deg': geometry['cartesian_fov_deg'],
+              'max_range': geometry['range_m'], 'min_range': geometry['min_range_m']}
+    for name in ('threshold_percentile', 'min_threshold', 'min_blob_area'):
+        value = getattr(args, name)
+        if value is not None:
+            params[name] = value
+            params['region_' + name] = value
+    for old, new in (('max_blob_area', 'region_max_blob_area'),
+                     ('max_region_range', 'region_max_range'), ('near_gain', 'region_near_gain')):
+        value = getattr(args, old)
+        if value is not None:
+            params[old] = value
+            params[new] = value
+    if not geometry['metric_geometry']:
+        params.update(suppress_boundary_like_blobs=False, suppress_near_noise_blobs=False,
+                      region_max_range=0.0, region_near_gain=0.0, obstacle_max_range=0.0)
+    return params
+
+
+def _save_image(path, image, source=None, safety=None):
+    if safety is not None:
+        safety.guard_write(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if source and path.resolve() == Path(source).resolve():
+        raise ValueError('refusing to overwrite a source image')
+    if not cv2.imwrite(str(path), image):
+        raise IOError('could not write image: ' + str(path))
+
+
+def _counts(result):
+    return dict(candidates=len(result[0]), scene_candidates=len(result[1]), suppressed=len(result[2]))
+
+
+def _output_paths(output, stem, legacy=False):
+    paths = {
+        'original_fan': output / 'original_fan' / (stem + '.png'),
+        'processed_fan': output / 'processed_fan' / (stem + '.png'),
+        'detections': output / 'detections' / (stem + '_det.png'),
+        'geometry': output / 'geometry' / (stem + '.json'),
+        'statistics': output / 'statistics' / (stem + '.json'),
+    }
+    if not legacy:
+        paths['processed_raw'] = output / 'processed_raw' / (stem + '.png')
+    return paths
+
+
+def _preflight(output, source_paths, stems=None, legacy=False):
+    safety = OutputPreflight(source_paths)
+    paths = [output / 'summary.json']
+    for stem in stems or []:
+        paths.extend(_output_paths(output, stem, legacy).values())
+    safety.plan(paths)
+    return safety
+
+
+def _record_result(output, frame, geometry, before_raw, after_raw, original_fan,
+                   processed_fan, fan_mask, config, args, legacy=False, safety=None):
+    """Detect in canonical online coordinates; flip only saved fan previews."""
+    params = detector_parameters(args, geometry, legacy)
     detector = make_offline_detector(params)
-
-    mode = '区域模式' if args.region else '检测器模式'
-    print('[batch_sonar] 输入目录: {0}（{1} 张）'.format(input_dir, len(files)))
-    print('[batch_sonar] 输出目录: {0} | 滤波图: {1} | {2} | 去噪 {3}'.format(
-        output_dir, denoised_dir, mode, args.denoise))
-
-    total_count = 0
-    images_with_target = 0
-    for index, name in enumerate(files):
-        source = os.path.join(input_dir, name)
-        image, fan_mask = load_fan_image(source)
-        if image is None:
-            print('[{0}/{1}] [skip] 无法读取: {2}'.format(index + 1, len(files), source))
-            continue
-
-        # 扇形图原点在上方（近距在上），检测器约定第 0 行为最远距离，翻转后处理
-        flipped = np.flipud(image)
-        flipped_mask = np.flipud(fan_mask) if fan_mask is not None else None
-        processed = preprocess_image(flipped, args.denoise)
-        if args.range_norm:
-            footprint = detector.valid_mask(*flipped.shape)
-            if flipped_mask is not None:
-                footprint = footprint & flipped_mask
-            processed = remove_range_arcs(processed, footprint, args.range_norm_smooth)
-        # 滤波后（未加检测框）的图像另存到 denoised_output/
-        cv2.imwrite(os.path.join(denoised_dir, output_name(name, '_den')),
-                    np.flipud(processed))
-
-        if args.region:
-            regions = detect_regions(detector, processed, flipped_mask)
-            if args.max_regions > 0:
-                regions = regions[:args.max_regions]
-            annotated = annotate_regions(processed, regions)
-            annotated = np.flipud(annotated)  # 翻回原方向保存
-            if regions:
-                images_with_target += 1
-                total_count += len(regions)
-            detail = ' | '.join(
-                'a={0} i={1:.0f} w={2:.0f} r={3:.1f}m b={4:+.0f}deg len={5:.1f}m'.format(
-                    item['area'], item['mean_intensity'], item['weight'], item['range'],
-                    math.degrees(item['bearing']), item['shape']['physical_length_m'])
-                for item in regions
-            )
-            print('[{0}/{1}] {2} -> {3} | 区域 {4} | {5}'.format(
-                index + 1, len(files), name, output_name(name), len(regions), detail))
-        else:
-            candidates, scene_candidates, suppressed = detect_image(detector, processed, flipped_mask)
-            annotated = annotate_image(processed, candidates, scene_candidates, suppressed)
-            annotated = np.flipud(annotated)  # 翻回原方向保存
-            if candidates:
-                images_with_target += 1
-                total_count += len(candidates)
-            detail = ' | '.join(
-                'r={0:.1f}m b={1:+.0f}deg s={2:.2f}'.format(
-                    item['range'], math.degrees(item['bearing']), item['score'])
-                for item in candidates
-            )
-            print('[{0}/{1}] {2} -> {3} | 候选 {4} 抑制 {5} | {6}'.format(
-                index + 1, len(files), name, output_name(name),
-                len(candidates), len(suppressed), detail))
-
-        out_path = os.path.join(output_dir, output_name(name))
-        cv2.imwrite(out_path, annotated)
-
-        if args.show:
-            cv2.imshow(name, annotated)
-            if cv2.waitKey(30) & 0xFF == ord('q'):
-                break
-
+    original_result = detect_image(detector, original_fan, fan_mask)
+    result = detect_image(detector, processed_fan, fan_mask)
+    candidates, scene_candidates, suppressed = result
+    annotated = annotate_image(processed_fan, candidates, scene_candidates, suppressed)
+    stem = frame['name']
+    source = frame['source'].get('path')
+    saved = _output_paths(output, stem, legacy)
+    if not legacy:
+        _save_image(saved['processed_raw'], after_raw, source, safety)
+    # Converter/detector use far-at-row-zero Cartesian coordinates. Native input
+    # is never flipped. Only saved human previews use the top-origin convention.
+    _save_image(saved['original_fan'], np.flipud(original_fan), source, safety)
+    _save_image(saved['processed_fan'], np.flipud(processed_fan), source, safety)
+    _save_image(saved['detections'], np.flipud(annotated), source, safety)
+    write_json(saved['geometry'], geometry, safety)
+    valid = fan_mask if legacy else native_valid_mask(geometry)
+    domain = 'legacy_cartesian_rows' if legacy else 'native_range_beam'
+    report = {
+        'source': frame['source'], 'input_mode': 'fan_legacy' if legacy else 'raw',
+        'native_shape': list(before_raw.shape), 'preprocessing': config,
+        'detector_parameters': dict(DETECTOR_PARAMS, **params),
+        'geometry': geometry, 'metric_geometry': geometry['metric_geometry'],
+        'measurement_status': ('approximate metric geometry' if geometry.get('approximate') else
+                               'metric sampling geometry; calibration depends on source') if geometry['metric_geometry'] else
+                              'uncalibrated normalized preview; pixel detections only',
+        'pixel_coordinates': 'saved fan previews: top-center origin, near at top, screen left/right preserved',
+        'before': image_statistics(before_raw, valid, domain),
+        'after': image_statistics(after_raw, valid, domain),
+        'candidate_counts': {'before': _counts(original_result), 'after': _counts(result)},
+        'candidates': preview_detections(candidates, processed_fan.shape[0], geometry['metric_geometry']),
+        'scene_candidates': preview_detections(scene_candidates, processed_fan.shape[0], geometry['metric_geometry']),
+        'suppressed': preview_detections(suppressed, processed_fan.shape[0], geometry['metric_geometry']),
+        'outputs': {key: str(value) for key, value in saved.items()},
+    }
+    write_json(saved['statistics'], report, safety)
+    print('[batch_sonar] %s | %s | candidates %d -> %d | stripe RMS %.2f -> %.2f | local contrast %.2f -> %.2f' % (
+        stem, report['measurement_status'], len(original_result[0]), len(candidates),
+        report['before']['stripe_residual']['rms_gray'], report['after']['stripe_residual']['rms_gray'],
+        report['before']['local_contrast']['rms_gray'], report['after']['local_contrast']['rms_gray']))
     if args.show:
-        cv2.destroyAllWindows()
-    print('[batch_sonar] 完成: 处理 {0} 张, 检出 {1} 个, 有目标的图像 {2} 张'.format(
-        len(files), total_count, images_with_target))
-    return 0
+        cv2.imshow(stem, np.flipud(annotated))
+    return report
+
+
+def main(argv=None):
+    parser = build_argument_parser()
+    args = parser.parse_args(argv)
+    source = Path(args.path).expanduser().resolve()
+    if not source.exists():
+        parser.error('input does not exist: ' + str(source))
+    if args.region is None:
+        args.region = args.input_mode == 'raw'
+    if args.input_mode == 'raw' and args.denoise is not None and args.denoise not in ('none', 'median'):
+        parser.error('native preprocessing supports --denoise none/median; select fan_legacy for old fan filters')
+    if args.row_background_alpha is not None and not 0.0 <= args.row_background_alpha <= 1.0:
+        parser.error('--row-background-alpha must be in [0,1]')
+    if min(args.cartesian_width, args.cartesian_height) < 2:
+        parser.error('Cartesian preview dimensions must be at least two pixels')
+    if not 0.0 < args.preview_fov_deg < 180.0:
+        parser.error('--preview-fov-deg must be between 0 and 180 degrees')
+    if source.suffix.lower() == '.bag' and args.input_mode != 'raw':
+        parser.error('bag input requires --input-mode raw')
+    if args.start_index < 0 or not np.isfinite(args.start_time) or args.start_time < 0:
+        parser.error('start index/time must be finite and nonnegative')
+    if args.start_time and source.suffix.lower() != '.bag':
+        parser.error('--start-time requires a ROS bag input')
+    output = Path(args.output_dir).expanduser().resolve() if args.output_dir else (
+        _workspace_root() / 'outputs' / 'sonar_preprocessing' / source.stem)
+    try:
+        explicit = load_geometry_file(args.geometry_file)
+        config = dict(DEFAULT_CONFIG)
+        if args.input_mode == 'raw' and args.preprocess_config:
+            config.update(load_yaml_mapping(args.preprocess_config, 'preprocess config'))
+        if args.no_preprocess is not None:
+            config['enabled'] = not args.no_preprocess
+        if args.input_mode == 'raw' and args.range_norm:
+            config['row_background_enabled'] = True
+        if args.no_row_background is not None:
+            config['row_background_enabled'] = not args.no_row_background
+        if args.row_background_alpha is not None:
+            config['row_background_alpha'] = args.row_background_alpha
+        if args.denoise is not None:
+            config['denoise_method'] = args.denoise
+        args.denoise = config['denoise_method'] if args.input_mode == 'raw' else (args.denoise or 'median')
+        if args.input_mode == 'raw' and args.denoise not in ('none', 'median'):
+            raise ValueError('native preprocessing config denoise_method must be none or median')
+        if args.input_mode == 'raw':
+            config.setdefault('opencv_threads', 1)
+            cv2.setNumThreads(max(1, int(config['opencv_threads'])))
+        defaults = ('jpg', 'jpeg') if args.input_mode == 'raw' else ('png', 'jpg', 'jpeg')
+        extensions = tuple('.' + ext.lower().lstrip('.') for ext in (args.ext or defaults))
+        reports = []
+        configuration_paths = [args.geometry_file, args.preprocess_config]
+        print('[batch_sonar] input=%s mode=%s output=%s' % (source, args.input_mode, output))
+        if args.input_mode == 'raw':
+            is_bag = source.suffix.lower() == '.bag'
+            if is_bag:
+                safety = _preflight(output, [source] + configuration_paths)
+                frames = iter_bag_frames(source, args.raw_topic, args.metadata_topic, args.max_images,
+                                        args.start_index, args.start_time)
+            else:
+                all_files = native_image_paths(source, extensions)
+                reserved = [source] if source.is_file() else source_image_paths(source) + all_files
+                files = all_files[args.start_index:]
+                if args.max_images > 0:
+                    files = files[:args.max_images]
+                safety = _preflight(output, reserved + configuration_paths, [path.stem for path in files])
+                frames = iter_native_images(files)
+            converter = ScanConverter()
+            for frame in frames:
+                if is_bag:
+                    safety.plan(_output_paths(output, frame['name']).values())
+                image = frame['image']
+                geometry = resolve_geometry(frame['metadata'], explicit, image.shape,
+                    args.cartesian_width, args.cartesian_height, args.preview_fov_deg)
+                original_fan = converter.convert(image, geometry)
+                processed, fan = process_raw(image, geometry, config, converter)
+                reports.append(_record_result(output, frame, geometry, image, processed,
+                    original_fan, fan, converter.valid_mask, config, args, safety=safety))
+                if args.show and cv2.waitKey(30) & 0xFF == ord('q'):
+                    break
+        else:
+            directory = source / args.fan_dir if source.is_dir() and (source / args.fan_dir).is_dir() else source
+            all_files = [directory] if directory.is_file() else sorted(
+                (p for p in directory.iterdir() if p.is_file() and p.suffix.lower() in extensions),
+                key=lambda p: natural_key(p.name))
+            reserved = [directory] if directory.is_file() else source_image_paths(directory) + all_files
+            files = all_files[args.start_index:]
+            if args.max_images > 0:
+                files = files[:args.max_images]
+            stems = [re.sub('_fan$', '', path.stem) for path in files]
+            safety = _preflight(output, reserved + configuration_paths, stems, legacy=True)
+            # The explicit legacy mode retains the historical 30m/130deg display
+            # assumptions, fan filtering, ring normalization and Gaussian stage.
+            geometry = {'range_m': DETECTOR_PARAMS['max_range'], 'min_range_m': DETECTOR_PARAMS['min_range'],
+                        'cartesian_fov_deg': DETECTOR_PARAMS['fov_deg'], 'metric_geometry': True,
+                        'calibrated': False, 'approximate': True, 'geometry_source': 'legacy_display_assumption'}
+            if explicit is not None:
+                geometry.update({key: value for key, value in explicit.items() if key in geometry})
+            for path in files:
+                image, mask = load_fan_image(str(path))
+                if image is None:
+                    raise ValueError('cannot read legacy fan: ' + str(path))
+                original = np.flipud(image)
+                mask = np.flipud(mask) if mask is not None else None
+                detector = make_offline_detector(detector_parameters(args, geometry, True))
+                mask = detector.valid_mask(*original.shape) if mask is None else mask & detector.valid_mask(*original.shape)
+                processed = preprocess_image(original, args.denoise)
+                if args.range_norm:
+                    processed = remove_range_arcs(processed, mask, args.range_norm_smooth)
+                frame = {'name': re.sub('_fan$', '', path.stem),
+                         'source': {'path': str(path), 'format': 'legacy derived fan display image'}}
+                reports.append(_record_result(output, frame, geometry, original, processed,
+                    original, processed, mask, {'denoise_method': args.denoise, 'range_norm_enabled': args.range_norm,
+                    'range_norm_smooth': args.range_norm_smooth}, args, legacy=True, safety=safety))
+                if args.show and cv2.waitKey(30) & 0xFF == ord('q'):
+                    break
+        if not reports:
+            parser.error('no matching native sonar images or bag Image messages found')
+        summary = {'source': str(source), 'input_mode': args.input_mode, 'frames': len(reports),
+                   'output_root': str(output), 'metric_frames': sum(r['metric_geometry'] for r in reports),
+                   'selection': {'start_index': args.start_index, 'start_time_sec': args.start_time,
+                                 'max_images': args.max_images},
+                   'candidate_counts': {'before': sum(r['candidate_counts']['before']['candidates'] for r in reports),
+                                        'after': sum(r['candidate_counts']['after']['candidates'] for r in reports)},
+                   'statistics_files': [r['outputs']['statistics'] for r in reports],
+                   'interpretation': 'Display-domain preprocessing statistics, not raw acoustic power calibration.'}
+        write_json(output / 'summary.json', summary, safety)
+        print('[batch_sonar] completed %d frames; summary=%s' % (len(reports), output / 'summary.json'))
+        return 0
+    except (ValueError, TypeError, OSError, ImportError) as exc:
+        print('[batch_sonar] ERROR: %s' % exc, file=sys.stderr)
+        return 1
+    finally:
+        if args.show:
+            cv2.destroyAllWindows()
 
 
 DETECTOR_MODULE = _load_detector_module()

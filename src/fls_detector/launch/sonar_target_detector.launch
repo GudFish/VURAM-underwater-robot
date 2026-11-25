@@ -13,16 +13,35 @@
 
   <arg name="enabled" default="true"/>
   <arg name="debug_window" default="false"/>
+  <arg name="input_mode" default="raw"/>
+  <arg name="_checked_input_mode" value="$(eval {'raw': True, 'fan_legacy': True}[arg('input_mode')])"/>
+  <arg name="preprocess_config" default="$(find fls_detector)/config/bhq750d_preprocess.yaml"/>
+  <arg name="geometry_file" default=""/>
 
   <!-- 声呐几何参数（实物实验传真实声呐参数，仿真保持默认） -->
   <arg name="fov_deg" default="130.0"/>
   <arg name="max_range" default="30.0"/>
   <arg name="min_range" default="0.2"/>
 
+  <!-- The detector pipeline owns preprocessing; renderers/drivers retain raw topics. -->
+  <include if="$(eval arg('enabled') and arg('input_mode') == 'raw')"
+           file="$(find fls_detector)/launch/forward_sonar_preprocessor.launch">
+    <arg name="config_file" value="$(arg preprocess_config)"/>
+    <arg name="geometry_file" value="$(arg geometry_file)"/>
+    <arg name="max_range" value="$(arg max_range)"/>
+    <arg name="min_range" value="$(arg min_range)"/>
+    <arg name="fov_deg" value="$(arg fov_deg)"/>
+  </include>
+
   <!-- ==================== 声呐目标检测节点 ==================== -->
   <node if="$(arg enabled)" name="forward_sonar_target_detector" pkg="fls_detector" type="forward_sonar_target_detector.py" output="screen">
+    <env name="OPENBLAS_NUM_THREADS" value="1"/>
+    <env name="OMP_NUM_THREADS" value="1"/>
+    <env name="MKL_NUM_THREADS" value="1"/>
     <!-- 话题接口参数：连接图像输入、方位引导和检测输出接口 -->
-    <param name="image_topic" value="/forward_sonar/image"/>
+    <param name="image_topic" value="$(eval '/forward_sonar/image_processed' if arg('input_mode') == 'raw' else '/forward_sonar/image')"/>
+    <param name="metadata_topic" value="$(eval '/forward_sonar/metadata_processed' if arg('input_mode') == 'raw' else '/forward_sonar/metadata')"/>
+    <param name="input_preprocessed" value="$(eval arg('input_mode') == 'raw')"/>
     <param name="bearing_topic" value="/target_acoustic_bearing"/>
     <param name="measurement_topic" value="/forward_sonar/measurement"/>
     <param name="candidate_topic" value="/forward_sonar/candidates"/>
@@ -78,8 +97,8 @@
     <param name="near_noise_min_physical_length_m" value="0.45"/>
 
     <!-- 可选预处理与区域级检测参数（离线批量标注工具同款，默认关闭保持原行为） -->
-    <param name="denoise_method" value="median"/>
-    <param name="range_norm_enabled" value="true"/>
+    <param name="denoise_method" value="$(eval 'none' if arg('input_mode') == 'raw' else 'median')"/>
+    <param name="range_norm_enabled" value="$(eval arg('input_mode') == 'fan_legacy')"/>
     <param name="use_region_detection" value="true"/>
     <!-- <param name="denoise_method" value="none"/>
     <param name="range_norm_enabled" value="false"/>

@@ -2,6 +2,10 @@
 <launch>
   <arg name="sonar_backend" default="raytrace"/>
   <arg name="sonar_multipath" default="false"/>
+  <arg name="sonar_input_mode" default="$(eval 'fan_legacy' if arg('sonar_backend') == 'legacy' else 'raw')"/>
+  <arg name="_checked_sonar_input_mode" value="$(eval {'raw': True, 'fan_legacy': True}[arg('sonar_input_mode')])"/>
+  <arg name="sonar_preprocess_config" default="$(find fls_detector)/config/bhq750d_preprocess.yaml"/>
+  <arg name="sonar_geometry_file" default=""/>
   <!-- ==================== 传感器与显示开关 ==================== -->
   <!-- 这一组参数控制前视声呐仿真、原始窗口和调试窗口是否启用。 -->
   <arg name="forward_sonar" default="true"/>
@@ -30,10 +34,25 @@
   </include>
 
   <!-- ==================== 声呐目标检测节点 ==================== -->
+  <include if="$(eval arg('forward_sonar') and arg('sonar_input_mode') == 'raw')"
+           file="$(find fls_detector)/launch/forward_sonar_preprocessor.launch">
+    <arg name="config_file" value="$(arg sonar_preprocess_config)"/>
+    <arg name="geometry_file" value="$(arg sonar_geometry_file)"/>
+    <arg name="max_range" value="30.0"/>
+    <arg name="min_range" value="0.2"/>
+    <arg name="fov_deg" value="130.0"/>
+  </include>
   <!-- 这一组参数用于从前视声呐图像中提取候选目标、场景候选和调试图像。 -->
   <node if="$(arg forward_sonar)" name="forward_sonar_target_detector" pkg="fls_detector" type="forward_sonar_target_detector.py" output="screen">
+    <env name="OPENBLAS_NUM_THREADS" value="1"/>
+    <env name="OMP_NUM_THREADS" value="1"/>
+    <env name="MKL_NUM_THREADS" value="1"/>
     <!-- 话题接口参数：连接图像输入、方位引导和检测输出接口。 -->
-    <param name="image_topic" value="/forward_sonar/image"/>
+    <param name="image_topic" value="$(eval '/forward_sonar/image_processed' if arg('sonar_input_mode') == 'raw' else '/forward_sonar/image')"/>
+    <param name="metadata_topic" value="$(eval '/forward_sonar/metadata_processed' if arg('sonar_input_mode') == 'raw' else '/forward_sonar/metadata')"/>
+    <param name="input_preprocessed" value="$(eval arg('sonar_input_mode') == 'raw')"/>
+    <param name="denoise_method" value="none"/>
+    <param name="range_norm_enabled" value="false"/>
     <param name="bearing_topic" value="/target_acoustic_bearing"/>
     <param name="measurement_topic" value="/forward_sonar/measurement"/>
     <param name="candidate_topic" value="/forward_sonar/candidates"/>

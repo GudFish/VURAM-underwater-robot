@@ -1,0 +1,8 @@
+# Shared native range x beam preprocessing for online and offline use.
+# Rows increase from near to far. Wide planar returns may be attenuated.
+enabled: true
+row_background_enabled: true
+row_background_alpha: 1.0
+denoise_method: median
+# Online OpenCV worker cap; avoids competing with the raytrace renderer pool.
+opencv_threads: 1

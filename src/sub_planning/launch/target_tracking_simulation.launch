@@ -2,6 +2,9 @@
 <launch>
   <arg name="sonar_backend" default="raytrace"/>
   <arg name="sonar_multipath" default="false"/>
+  <arg name="sonar_input_mode" default="$(eval 'fan_legacy' if arg('sonar_backend') == 'legacy' else 'raw')"/>
+  <arg name="sonar_preprocess_config" default="$(find fls_detector)/config/bhq750d_preprocess.yaml"/>
+  <arg name="sonar_geometry_file" default=""/>
   <!-- One geometry for rendering, detection, planning, and metrics. -->
   <arg name="sonar_range" default="15.0"/>
   <arg name="sonar_min_range" default="0.2"/>
@@ -30,7 +33,7 @@
   <arg name="random_seed" default="42"/>
 
   <!-- ==================== rosbag 记录参数 ==================== -->
-  <!-- record_bag: 是否同步记录 rosbag（默认开启） -->
+  <!-- record_bag: 是否同步记录 rosbag（默认关闭） -->
   <arg name="record_bag" default="false"/>
   <!-- bag_dir: bag 输出目录 -->
   <arg name="bag_dir" default="$(env HOME)/ardupilot_ws/bagfiles"/>
@@ -38,6 +41,8 @@
   <arg name="bag_images" default="false"/>
 
   <!-- ==================== 指标输出参数 ==================== -->
+  <!-- record_metrics: 是否保存指标 CSV（默认关闭），命令行 record_metrics:=true 开启 -->
+  <arg name="record_metrics" default="false"/>
   <!-- output_dir: metrics CSV 输出目录（持久化，重启不丢失） -->
   <arg name="output_dir" default="$(env HOME)/sub_planning_metrics"/>
 
@@ -105,6 +110,9 @@
 
   <!-- ==================== 6. 声呐目标检测（可复用 launch） ==================== -->
   <include file="$(find fls_detector)/launch/sonar_target_detector.launch">
+    <arg name="input_mode" value="$(arg sonar_input_mode)"/>
+    <arg name="preprocess_config" value="$(arg sonar_preprocess_config)"/>
+    <arg name="geometry_file" value="$(arg sonar_geometry_file)"/>
     <arg name="enabled" value="$(eval arg('forward_sonar') and arg('method') != 'b1_bearing_only')"/>
     <arg name="debug_window" value="$(arg forward_sonar_debug_window)"/>
     <arg name="max_range" value="$(arg sonar_range)"/>
@@ -366,7 +374,7 @@
   </node>
 
 
-  <include file="$(find sub_planning)/launch/metrics_logger.launch">
+  <include if="$(arg record_metrics)" file="$(find sub_planning)/launch/metrics_logger.launch">
     <arg name="method" value="$(arg method)"/>
     <arg name="random_seed" value="$(arg random_seed)"/>
     <arg name="output_dir" value="$(arg output_dir)"/>

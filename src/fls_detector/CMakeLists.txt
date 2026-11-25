@@ -23,7 +23,9 @@ if(CATKIN_ENABLE_TESTING)
   add_test(NAME sonar_renderer COMMAND test_sonar_renderer
     ${CMAKE_CURRENT_SOURCE_DIR}/../vuram_description/meshes/AUV.STL)
   add_test(NAME sonar_tools COMMAND ${PYTHON_EXECUTABLE} -m pytest -q
-    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sonar_tools.py)
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sonar_tools.py
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sonar_preprocessing.py
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sonar_batch_safety.py)
 endif()
 add_executable(benchmark_sonar_renderer tests/benchmark_sonar_renderer.cpp)
 target_link_libraries(benchmark_sonar_renderer sonar_renderer)
@@ -35,6 +37,7 @@ catkin_install_python(PROGRAMS
   scripts/visualization/forward_sonar_image_viewer.py
   scripts/visualization/forward_sonar_range_viz.py
   scripts/calibrate_sonar_noise.py
+  scripts/sensors/forward_sonar_preprocessor.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 install(TARGETS sonar_renderer forward_sonar_raytrace_node benchmark_sonar_renderer
   ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}

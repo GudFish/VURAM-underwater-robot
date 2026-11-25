@@ -18,9 +18,15 @@ spec.loader.exec_module(calibrate)
 
 def load_launch_parameters(path, arguments):
     # Parse the real include graph without starting MAVROS or a controller.
+    import os
     import roslaunch
+    from unittest.mock import patch
     config = roslaunch.config.ROSLaunchConfig()
-    roslaunch.xmlloader.XmlLoader().load(str(path), config, argv=arguments, verbose=False)
+    # Tests also run from CTest without sourcing this workspace's setup.bash.
+    package_path = str(SCRIPTS.parents[1]) + os.pathsep + os.environ.get('ROS_PACKAGE_PATH', '')
+    with patch.dict(os.environ, {'ROS_PACKAGE_PATH': package_path}), \
+            patch.object(roslaunch.substitution_args, '_rospack', None):
+        roslaunch.xmlloader.XmlLoader().load(str(path), config, argv=arguments, verbose=False)
     return {name: param.value for name, param in config.params.items()}, config
 
 
@@ -28,7 +34,8 @@ def load_launch_parameters(path, arguments):
 @pytest.mark.parametrize('distance', [5., 10., 15., 30.])
 def test_tracking_launch_uses_one_sonar_geometry(method, distance):
     launch = SCRIPTS.parents[1] / 'sub_planning/launch/target_tracking_simulation.launch'
-    params, config = load_launch_parameters(launch, [f'method:={method}', f'sonar_range:={distance}'])
+    params, config = load_launch_parameters(launch, [f'method:={method}', f'sonar_range:={distance}',
+                                                     'record_metrics:=true'])
     planner = 'mpc_dynamic_target_tracker' if method == 'b2_ce_nmpc' else 'mpc_belief_target_tracker'
     for node in [planner, 'metrics_logger']:
         assert params[f'/{node}/sonar_max_range'] == distance
@@ -55,7 +62,8 @@ def test_tracking_launch_uses_one_sonar_geometry(method, distance):
 
 def test_tracking_default_range_and_custom_aperture():
     launch = SCRIPTS.parents[1] / 'sub_planning/launch/target_tracking_simulation.launch'
-    params, _ = load_launch_parameters(launch, ['sonar_fov_deg:=120', 'sonar_min_range:=0.3'])
+    params, _ = load_launch_parameters(launch, ['sonar_fov_deg:=120', 'sonar_min_range:=0.3',
+                                               'record_metrics:=true'])
     for node in ['forward_sonar_sim', 'forward_sonar_target_detector', 'forward_sonar_range_viz']:
         assert params[f'/{node}/max_range'] == 15.
         assert params[f'/{node}/min_range'] == .3
@@ -265,3 +273,50 @@ def test_noise_cli_selects_time_window_and_masks_contaminated_rows(tmp_path, sam
     assert report['raw_gray']['saturated_fraction'] == 0.
     assert report['raw_gray']['per_range_mean'][:2] == [None, None]
     assert report['raw_gray']['per_range_mean'][6:] == [None, None]
+
+
+@pytest.mark.parametrize('input_mode', ['raw', 'fan_legacy'])
+def test_detector_launch_owns_exactly_one_native_preprocessor(input_mode):
+    _, config = load_launch_parameters(SCRIPTS.parent / 'launch/sonar_target_detector.launch',
+                                       ['input_mode:=' + input_mode])
+    raw = input_mode == 'raw'
+    assert sum(n.name == 'forward_sonar_preprocessor' for n in config.nodes) == int(raw)
+    assert sum(n.name == 'forward_sonar_target_detector' for n in config.nodes) == 1
+    params = {name: param.value for name, param in config.params.items()}
+    prefix = '/forward_sonar_target_detector/'
+    assert params[prefix + 'input_preprocessed'] == raw
+    assert params[prefix + 'image_topic'] == ('/forward_sonar/image_processed' if raw else '/forward_sonar/image')
+    assert params[prefix + 'metadata_topic'] == ('/forward_sonar/metadata_processed' if raw else '/forward_sonar/metadata')
+    assert params[prefix + 'denoise_method'] == ('none' if raw else 'median')
+    assert params[prefix + 'range_norm_enabled'] == (not raw)
+    if raw:
+        assert params['/forward_sonar_preprocessor/row_background_alpha'] == 1.
+        assert params['/forward_sonar_preprocessor/denoise_method'] == 'median'
+
+
+@pytest.mark.parametrize('recompute', [False, True])
+def test_bag_recompute_isolates_recorded_detection_and_processed_streams(recompute):
+    _, config = load_launch_parameters(SCRIPTS.parents[1] / 'sub_planning/launch/rosbag_play.launch',
+                                       ['bag:=test.bag', 'record_sonar_video:=true',
+                                        'sonar_debug:=' + str(recompute).lower()])
+    play = next(n for n in config.nodes if n.name == 'rosbag_play')
+    remaps = dict(play.remap_args)
+    assert sum(n.name == 'forward_sonar_preprocessor' for n in config.nodes) == int(recompute)
+    assert sum(n.name == 'forward_sonar_target_detector' for n in config.nodes) == int(recompute)
+    assert '/forward_sonar/image_raw' not in remaps
+    assert '/forward_sonar/metadata' not in remaps
+    if recompute:
+        expected = ['debug_image', 'detection_debug', 'measurement', 'candidates', 'scene_candidates',
+                    'obstacles', 'image_processed_raw', 'image_processed', 'metadata_processed']
+        assert remaps == {'/forward_sonar/' + topic: '/recorded/forward_sonar/' + topic for topic in expected}
+    else:
+        assert not remaps  # Video-only playback retains the original recorded output.
+
+
+def test_bearing_only_tracking_does_not_start_sonar_processing():
+    _, config = load_launch_parameters(SCRIPTS.parents[1] / 'sub_planning/launch/target_tracking_simulation.launch',
+                                       ['method:=b1_bearing_only', 'show_rviz:=false', 'forward_sonar_debug_window:=false'])
+    names = {n.name for n in config.nodes}
+    assert 'forward_sonar_preprocessor' not in names
+    assert 'forward_sonar_target_detector' not in names
+    assert 'forward_sonar_sim' not in names

@@ -76,12 +76,53 @@ walls:
 
 现有检测器的区域形态学核由固定 5×5 改为可配置 `region_morphology_size`，默认 3×3，以保留物理模型产生的窄距离回波；设为 5 可复现原来的区域开运算。检测器不读取实例真值。
 
+## 在原始矩形图中预处理
+
+实机和 raytrace 的默认检测链路为 **原始距离×波束图 → 逐行背景扣除 → 3×3 中值去噪 → 扇形转换 → 检测**。矩形图第 0 行最近，每一列对应一个波束；等距离干扰在这里是横条纹。每行跨有效波束取中值作为背景，以浮点相减后裁剪灰度；默认不平滑距离剖面。转换后的扇形图不再做中值、去弧纹或高斯滤波，阈值、形态学、连通域和方位门控仍在扇形域执行。
+
+独立配置为 `config/bhq750d_preprocess.yaml`：`row_background_enabled`、`row_background_alpha`（0–1，默认 1）、`denoise_method`（`median` 或 `none`），以及整个预处理的 `enabled`。`enabled: false` 保留原始灰度并继续转换；它不关闭处理节点。`noise_profile` 仍控制原始仿真噪声，与预处理配置分别管理。默认会衰减占据多数波束的宽面回波；单行或单波束细目标可用 `denoise_method: none`，避免被 3×3 中值删除。
+
+原始 `/forward_sonar/image_raw` 和 `/forward_sonar/image` 保持原样。新增 `image_processed_raw` 为处理后的矩形图，`image_processed` 为检测器输入的 512×256 扇形图，`metadata_processed` 保存对应帧的几何、处理参数和耗时。源图的时间戳、序号、坐标系保持不变。显示原始扇形的窗口仍可用于对比；检测调试窗口显示处理后的图。
+
+转换使用实际 SDK 距离步长和波束角，不把最小显示距离当作原始图第一行。已发布原始图上的 flip 不再执行第二遍，保留既有显示映射的 SDK lookup；本轮不重新标定机体左右方位。实机逐 ping 元数据用精确采集时间和坐标系匹配：SDK ping ID 与 ROS 自动生成的序号是不同计数；处理后元数据使用收到的 ROS 序号。raytrace 复用锁存静态几何。最多等待 5 帧、0.5 秒，缺失几何时告警并丢帧，不按图像尺寸猜量程。
+
+两个 Python 图像节点默认使用 OpenCV 单线程，launch 同时限制各自的 BLAS 线程，减少与 C++ 渲染器争用；渲染器的 OpenMP 配置独立保留。性能验证分别记录独立预处理耗时，以及并发运行时直到检测调试图发布的整条链路耗时。
+
+处理后扇形图的区域面积和形态学尺度以 10 m、512×256、130°、最小距离 0.2 m 为参考，按实际物理像素间距换算。这样 15 m 显示中的单行强回波不会再被固定 3×3 开运算清除；10 m 参数保持原值。`region_reference_range_m<=0` 可恢复固定像素规则；legacy 与未标定预览继续使用原规则。
+
+```bash
+# 在线实机／仿真入口默认已经使用新链路。
+roslaunch sub_planning target_tracking_simulation.launch sonar_backend:=raytrace
+
+# 离线原始 JPG；未提供几何时只输出未标定预览和像素检测框。
+rosrun fls_detector batch_sonar_image_detector.py ~/AUV_sonar_images/frame1
+
+# 离线使用相同预处理配置；处理运动 bag 中间的三帧。
+rosrun fls_detector batch_sonar_image_detector.py real.bag --start-time 56 --max-images 3 \
+  --preprocess-config "$(rospack find fls_detector)/config/bhq750d_preprocess.yaml" \
+  --geometry-file "$(rospack find fls_detector)/config/bhq750d_historical_256_geometry.yaml"
+
+# 无元数据的历史 10 m bag，明确选择近似采样几何后重新检测。
+roslaunch sub_planning rosbag_play.launch bag:=experiment/xiawu/proposed_real_ts_nvidia_desktop_20260914_144517.bag \
+  sonar_debug:=true \
+  sonar_geometry_file:=$(rospack find fls_detector)/config/bhq750d_historical_256_geometry.yaml
+
+# 单独接入已发布的原始图+元数据，不再启动另一个检测链路。
+roslaunch fls_detector forward_sonar_preprocessor.launch
+```
+
+离线工具默认输出到工作区 `outputs/sonar_preprocessing/`，不覆盖输入。无可靠几何的 JPG 仅按 130°均匀方向和归一化距离预览，保留屏幕左右关系；不会把这些预览参数输出为米制量测。`--geometry-file` 可指定实际采样几何，`--input-mode fan_legacy` 显式读取旧扇形图。`bhq750d_historical_256_geometry.yaml` 是 **494×256、10 m、均匀波束的近似**，不能作为 468／625 行静止图的设备标定。重新计算 bag 检测时，回放入口将历史检测及处理图话题转到独立命名空间，避免同一话题双重发布。
+
+共享检测入口参数为 `input_mode`、`preprocess_config`、`geometry_file`；跟踪和回放入口对应 `sonar_input_mode`、`sonar_preprocess_config`、`sonar_geometry_file`。只有扇形输出的 `legacy` 仿真自动使用 `fan_legacy` 旧处理路线。
+
 ## 输出和实机标定
 
 | 话题 | 消息／含义 |
 |---|---|
 | `/forward_sonar/image` | `sensor_msgs/Image`，512×256 `mono8` 扇形图 |
 | `/forward_sonar/image_raw` | `sensor_msgs/Image`，距离×波束 `mono8`，已经应用显示映射 |
+| `/forward_sonar/image_processed_raw`、`image_processed` | `mono8`，矩形域预处理结果及其扇形图；检测器读取后者 |
+| `/forward_sonar/metadata_processed` | 逐帧 JSON，匹配处理图的整数时间戳、几何、处理配置和耗时 |
 | `/forward_sonar/direct_raw` | `32FC1`，无噪声、无 TVG 的直接回波相对线性功率 |
 | `/forward_sonar/wrt_raw`、`prt_raw` | `32FC1`，独立的多径相对线性功率 |
 | `/forward_sonar/instance_raw`、`instance_image` | `16UC1`，直接回波的主贡献实例；不对类别编号做双线性插值 |
@@ -121,8 +162,9 @@ ROI 必须由用户确认没有目标，程序的稳健裁剪不能自动辨认�
 ```bash
 source devel/setup.bash
 ./devel/lib/fls_detector/test_sonar_renderer src/vuram_description/meshes/AUV.STL
-python3 -m pytest -q src/fls_detector/tests/test_sonar_tools.py
+python3 -m pytest -q src/fls_detector/tests/test_sonar_tools.py src/fls_detector/tests/test_sonar_preprocessing.py src/fls_detector/tests/test_sonar_batch_safety.py
 python3 src/fls_detector/tests/ros_sonar_smoke.py
+python3 src/fls_detector/tests/ros_sonar_smoke.py --range 15
 ./devel/lib/fls_detector/benchmark_sonar_renderer src/vuram_description/meshes/AUV.STL 40 0
 ./devel/lib/fls_detector/benchmark_sonar_renderer src/vuram_description/meshes/AUV.STL 40 1
 ```

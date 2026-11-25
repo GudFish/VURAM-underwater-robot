@@ -54,6 +54,9 @@
        从波束表读取后标定），否则检测器/规划器的角度几何会失准。 -->
   <arg name="sonar_fov_deg" default="130.0"/>
   <arg name="sonar_min_range" default="0.2"/>
+  <arg name="sonar_input_mode" default="raw"/>
+  <arg name="sonar_preprocess_config" default="$(find fls_detector)/config/bhq750d_preprocess.yaml"/>
+  <arg name="sonar_geometry_file" default=""/>
   <arg name="sonar_gain" default="20"/>
   <arg name="sonar_mode" default="2"/>  <!-- 1=LF, 2=HF -->
   <arg name="sonar_publish_rate" default="10.0"/>
@@ -155,6 +158,9 @@
 
   <!-- ==================== 5. 声呐目标检测（可复用 launch，真实图像） ==================== -->
   <include file="$(find fls_detector)/launch/sonar_target_detector.launch">
+    <arg name="input_mode" value="$(arg sonar_input_mode)"/>
+    <arg name="preprocess_config" value="$(arg sonar_preprocess_config)"/>
+    <arg name="geometry_file" value="$(arg sonar_geometry_file)"/>
     <arg name="enabled" value="$(eval arg('sonar_enable') and arg('method') != 'b1_bearing_only')"/>
     <arg name="debug_window" value="$(eval arg('sonar_enable') and arg('method') != 'b1_bearing_only' and arg('sonar_debug_window'))"/>
     <arg name="fov_deg" value="$(arg sonar_fov_deg)"/>
@@ -434,9 +440,8 @@
   ==================================================================== -->
   <!-- 与实物实验同步记录关键话题，命名: {bag_dir}/{method}_real_{timestamp}.bag
        话题按数据用途分组，覆盖真值、估计、控制、感知、规划与可视化回放全链路。 -->
-  <!-- 只记录原始极坐标图与标注调试图：笛卡尔转换图 /forward_sonar/image
-       与 debug_image 同视角（标注即画在笛卡尔图上），不重复记录省体积。 -->
-  <arg name="image_topics" value="$(eval '/forward_sonar/image_raw /forward_sonar/debug_image' if arg('record_images') else '')"/>
+  <!-- Keep acquisition pixels and processed outputs separately for reproducible replay. -->
+  <arg name="image_topics" value="$(eval '/forward_sonar/image_raw /forward_sonar/image_processed_raw /forward_sonar/image_processed /forward_sonar/debug_image' if arg('record_images') else '')"/>
   <node if="$(arg record_bag)" name="rosbag_record" pkg="rosbag" type="record" output="screen"
         args="--lz4 -O $(arg bag_dir)/$(arg method)_real_$(anon ts).bag
               /dynamic_target/pose /dynamic_target/marker /target_gps/fix /target_gps/debug
@@ -452,7 +457,7 @@
               /mavros/setpoint_raw/local /mavros/setpoint_raw/attitude
               /forward_sonar/measurement /forward_sonar/candidates
               /forward_sonar/scene_candidates /forward_sonar/obstacles
-              /forward_sonar/detection_debug /forward_sonar/metadata /forward_sonar/render_stats
+              /forward_sonar/detection_debug /forward_sonar/metadata /forward_sonar/metadata_processed /forward_sonar/render_stats
               /planner/solver_time /planner/alpha /planner/recovery_status
               /tf /tf_static
               /boundary_loader/plan_visualization /boundary_loader/sim_visualization
