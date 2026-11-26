@@ -8,3 +8,11 @@ kd_xyz: [40.0, 40.0, 32.0]
 # Pitch is not an independently controlled action in the five-axis interface.
 kp_att: [2.49, 2.60]
 kd_att: [1.245, 1.30]
+
+# 6DOF 输出通道方向超参数（±1），通道序：
+#   CH1=pitch、CH2=roll、CH3=throttle、CH4=yaw、CH5=forward、CH6=lateral。
+# 默认 [1,1,1,-1,1,-1] 复现 VECTORED 语义换算（yaw/lateral 因训练口径与
+# ArduSub 正方向相反取 -1）。实车某轴输出方向相反时，把对应位置改成 -1，
+# 例如 roll 方向反了（正指令应右舷下沉却左倾）：
+#   dof_signs: [1, -1, 1, -1, 1, -1]
+dof_signs: [1, 1, 1, -1, 1, -1]
