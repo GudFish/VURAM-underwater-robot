@@ -65,7 +65,9 @@ def test_dvl_starts_device_fusion_and_switches_control_and_display(deployment):
     assert params[prefix + 'check_mavros_imu'] is False
     assert params[prefix + 'save_data'] is False
     assert sorted(node.type for node in dvl_nodes(config)) == [
-        'dvl_fusion_node.py', 'dvl_velocity_node.py']
+        'dvl_fusion_node.py', 'dvl_velocity_node.py', 'mavros_pressure_node.py']
+    assert params['/dvl_odometry_node/depth_source'] == 'pressure'
+    assert params['/dvl_pressure/message_id'] == 137
     assert not any(node.name == 'dvl_ekf' for node in config.nodes)
     assert params['/dvl_velocity_node/ip'] == '192.168.1.95'
     assert params['/dvl_odometry_node/odom_rate'] == 20.

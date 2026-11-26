@@ -1,0 +1,7 @@
+# Uncalibrated template. Do not substitute standard atmospheric pressure.
+# At the water surface run: rosrun dvl_odometry calibrate_pressure.py
+# The script replaces this file with the measured reference and calibration metadata.
+format_version: 1
+units: Pa
+surface_pressure: null
+surface_pressure_variance: 0.0

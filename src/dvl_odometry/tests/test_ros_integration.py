@@ -55,7 +55,7 @@ def ros(tmp_path_factory):
 
 
 class Rig:
-    def __init__(self, ros, mode, sim_args=(), driver_args=()):
+    def __init__(self, ros, mode, sim_args=(), driver_args=(), wait_for_odom=True):
         self.rospy, self.env, self.directory = ros
         self.messages = collections.deque(maxlen=5000)
         self.poses = collections.deque(maxlen=5000)
@@ -81,8 +81,9 @@ class Rig:
         self.start('sim', ['roslaunch', 'dvl_odometry', 'dvl_simulator.launch', 'publish_imu:=true',
                            'port:=%d' % self.port]+list(sim_args))
         self.start('driver', ['roslaunch', 'dvl_odometry', 'dvl_odometry.launch', 'mode:='+mode,
-                              'ip:=127.0.0.1', 'port:=%d' % self.port, 'publish_tf:=true']+list(driver_args))
-        wait_for(lambda: len(self.messages) >= 5, timeout=15.)
+                              'ip:=127.0.0.1', 'port:=%d' % self.port, 'publish_tf:=true', 'depth_source:=none']+list(driver_args))
+        if wait_for_odom:
+            wait_for(lambda: len(self.messages) >= 5, timeout=15.)
 
     def start(self, name, command):
         path = self.directory/('%s-%d.log' % (name, time.time_ns()))
@@ -423,7 +424,7 @@ def test_mavros_waits_for_first_valid_dvl_measurement(rig_factory):
         time.sleep(.1)
     rig.start('restart-water-track', ['roslaunch', 'dvl_odometry', 'dvl_odometry.launch',
                                       'mode:=mavros_fused', 'ip:=127.0.0.1',
-                                      'port:=%d' % rig.port, 'reset_on_start:=false'])
+                                      'port:=%d' % rig.port, 'reset_on_start:=false', 'depth_source:=none'])
     time.sleep(2.)
     assert len(rig.messages) == 0
     assert any('waiting for fresh IMU' in s.message for s in rig.statuses('dvl/mavros_fused'))
@@ -431,3 +432,166 @@ def test_mavros_waits_for_first_valid_dvl_measurement(rig_factory):
         sock.sendall(b'{"command":"set_config","parameters":{"range_mode":"auto"}}\n')
         time.sleep(.1)
     wait_for(lambda: len(rig.messages) > 5)
+
+
+class PressureStream:
+    """Synthetic external sensor on the MAVROS raw bridge (or a ROS pressure topic)."""
+    def __init__(self, rospy, topic='/mavlink/from', raw=True):
+        import threading
+        from mavros_msgs.msg import Mavlink
+        from sensor_msgs.msg import FluidPressure
+        self.rospy, self.raw = rospy, raw
+        self.publisher = rospy.Publisher(topic, Mavlink if raw else FluidPressure, queue_size=10)
+        self.depth = 0.
+        self.enabled = True
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def run(self):
+        import struct
+        from mavros_msgs.msg import Mavlink
+        from sensor_msgs.msg import FluidPressure
+        index = 0
+        while not self.stop.wait(.05):
+            if not self.enabled:
+                continue
+            index += 1
+            pressure_pa = 100000.+1000.*9.80665*self.depth
+            message = Mavlink() if self.raw else FluidPressure()
+            message.header.stamp = self.rospy.Time.now()
+            message.header.frame_id = 'pressure_link'
+            if self.raw:
+                message.magic, message.framing_status = 253, Mavlink.FRAMING_OK
+                message.msgid, message.sysid, message.compid, message.len = 137, 1, 1, 14
+                payload = struct.pack('<Iffh', index*50, pressure_pa/100., 0., 2000)+b'\0\0'
+                message.payload64 = struct.unpack('<2Q', payload)
+            else:
+                message.fluid_pressure = pressure_pa
+                message.variance = 10000.
+            self.publisher.publish(message)
+
+    def close(self):
+        self.stop.set()
+        self.thread.join(timeout=2.)
+        self.publisher.unregister()
+
+
+@pytest.fixture
+def pressure_factory(ros):
+    streams = []
+    def factory(**kwargs):
+        stream = PressureStream(ros[0], **kwargs)
+        streams.append(stream)
+        return stream
+    yield factory
+    for stream in streams:
+        stream.close()
+
+
+def test_pressure_mavlink_dive_depth_survives_wrong_dr_and_underwater_reset(rig_factory, pressure_factory):
+    stream = pressure_factory()
+    rig = rig_factory('dvl_fused', sim_args=['speed:=0', 'yaw_rate:=0'],
+                      driver_args=['depth_source:=pressure', 'request_pressure_rate:=false',
+                                   'surface_pressure:=100000'])
+    time.sleep(.2)
+    for i in range(1, 41):
+        stream.depth = .05*i
+        time.sleep(.075)
+    time.sleep(.6)
+    assert rig.messages[-1].pose.pose.position.z == pytest.approx(-2., abs=.05)
+    assert abs(rig.poses[-1].pose.pose.position.z) < .01  # broken DR still reports zero
+    assert abs(rig.messages[-1].pose.pose.position.x) < .01
+    assert 18 < measured_rate(rig.messages) < 22
+    assert rig.statuses('dvl/pressure_transport')[-1].level == 0
+    assert rig.statuses('dvl/depth')[-1].level == 0
+    assert rig.messages[-1].pose.covariance[14] < rig.poses[-1].pose.covariance[14]
+    from std_srvs.srv import Trigger
+    reset = rig.rospy.ServiceProxy('/dvl_odometry/reset', Trigger)
+    assert reset().success
+    count = len(rig.messages)
+    wait_for(lambda: len(rig.messages) > count+5)
+    assert rig.messages[-1].pose.pose.position.z == pytest.approx(-2., abs=.05)
+    stream.enabled = False
+    time.sleep(1.4)
+    wait_for(lambda: rig.statuses('dvl/depth')[-1].level == 1, timeout=3.)
+    assert rig.messages[-1].pose.pose.position.z < -1.8  # no switch back to the faulty DR z
+    stream.enabled = True
+    stream.depth = 2.5
+    wait_for(lambda: abs(rig.messages[-1].pose.pose.position.z+2.5) < .05)
+    wait_for(lambda: rig.statuses('dvl/depth')[-1].level == 0, timeout=3.)
+
+
+def test_pressure_requires_measurement_and_supports_existing_fluid_pressure_topic(rig_factory, pressure_factory):
+    rig = rig_factory('dvl_fused', sim_args=['speed:=0', 'yaw_rate:=0'], wait_for_odom=False,
+                      driver_args=['depth_source:=pressure', 'pressure_input:=topic',
+                                   'depth_topic:=/test/water_pressure', 'surface_pressure:=100000'])
+    time.sleep(2.)
+    assert len(rig.messages) == 0
+    stream = pressure_factory(topic='/test/water_pressure', raw=False)
+    stream.depth = 1.5
+    wait_for(lambda: len(rig.messages) > 5)
+    wait_for(lambda: abs(rig.messages[-1].pose.pose.position.z+1.5) < .05)
+    stream.enabled = False
+    rig.fault('sim_pause_dr', 4.)
+    rig.fault('sim_pause_velocity', 4.)
+    time.sleep(1.5)
+    before = rig.messages[-1]
+    time.sleep(.3)
+    after = rig.messages[-1]
+    assert after.pose.pose.position.z == pytest.approx(before.pose.pose.position.z, abs=.001)
+    assert after.twist.covariance[14] >= 1e5
+    assert after.pose.covariance[14] > before.pose.covariance[14]
+
+
+@pytest.mark.parametrize('raw', [False, True])
+def test_manual_surface_calibration_persists_across_underwater_restart(
+        ros, rig_factory, pressure_factory, tmp_path, raw):
+    from dvl_odometry.pressure_calibration import load_calibration, save_calibration
+    topic = '/mavlink/from' if raw else '/test/calibrated_pressure'
+    stream = pressure_factory(raw=raw, topic=topic)
+    path = tmp_path/'surface.yaml'
+    save_calibration(path, dict(units='Pa', surface_pressure=101000.))
+    command = ['rosrun', 'dvl_odometry', 'calibrate_pressure.py', '--input', 'mavlink' if raw else 'topic',
+               '--pressure-topic', topic, '--no-request-rate', '--samples', '10', '--timeout', '8',
+               '--output', str(path)]
+    result = subprocess.run(command, env=ros[1], capture_output=True, text=True, timeout=12.)
+    assert result.returncode == 0, result.stdout+result.stderr
+    assert load_calibration(str(path))['surface_pressure'] == pytest.approx(100000., abs=.02)
+    before = path.read_bytes()
+    # A failed manual attempt must preserve the previous successful calibration.
+    failed = subprocess.run(command+['--input', 'topic', '--pressure-topic', '/test/absent_pressure',
+                                    '--timeout', '.5'], env=ros[1], capture_output=True, text=True, timeout=5.)
+    assert failed.returncode != 0
+    assert path.read_bytes() == before
+    stream.depth = 1.5
+    args = ['depth_source:=pressure', 'request_pressure_rate:=false',
+            'pressure_input:='+('mavlink' if raw else 'topic'), 'depth_topic:=/dvl/pressure' if raw
+            else 'depth_topic:='+topic, 'pressure_calibration_file:='+str(path)]
+    rig = rig_factory('dvl_fused', sim_args=['speed:=0', 'yaw_rate:=0'], driver_args=args)
+    assert rig.messages[-1].pose.pose.position.z == pytest.approx(-1.5, abs=.05)
+    driver = rig.processes[-1]
+    os.killpg(driver.pid, signal.SIGINT)
+    driver.wait(timeout=15.)
+    stream.depth = 2.
+    count = len(rig.messages)
+    rig.start('restarted_driver', ['roslaunch', 'dvl_odometry', 'dvl_odometry.launch',
+                                  'mode:=dvl_fused', 'ip:=127.0.0.1', 'port:=%d' % rig.port]+args)
+    wait_for(lambda: len(rig.messages) >= count+5, timeout=15.)
+    assert rig.messages[-1].pose.pose.position.z == pytest.approx(-2., abs=.05)
+    assert path.read_bytes() == before
+
+
+def test_missing_saved_surface_reference_fails_without_auto_calibration(
+        rig_factory, pressure_factory, tmp_path):
+    stream = pressure_factory(raw=False, topic='/test/uncalibrated_pressure')
+    stream.depth = 2.
+    path = tmp_path/'missing_surface.yaml'
+    rig = rig_factory('dvl_fused', wait_for_odom=False,
+                      driver_args=['depth_source:=pressure', 'pressure_input:=topic',
+                                   'depth_topic:=/test/uncalibrated_pressure',
+                                   'pressure_calibration_file:='+str(path)])
+    wait_for(lambda: rig.processes[-1].poll() is not None, timeout=15.)
+    assert not rig.messages
+    assert not path.exists()
+    assert 'calibrate_pressure.py' in rig.logs[-1][0].read_text()

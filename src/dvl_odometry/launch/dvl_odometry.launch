@@ -28,6 +28,44 @@
   <arg name="imu_future_tolerance" default="0.02"/>
   <arg name="imu_topic" default="/mavros/imu/data"/>
 
+  <!-- Only dvl_fused uses this independent vertical estimator. -->
+  <arg name="depth_source" default="pressure"/>
+  <arg name="depth_topic" default="$(eval {'pressure': '/dvl/pressure', 'relative_alt': '/mavros/global_position/rel_alt', 'local_odom': '/mavros/local_position/odom', 'local_pose': '/mavros/local_position/pose', 'none': '/dvl/pressure'}[arg('depth_source')])"/>
+  <arg name="depth_timeout" default="1.0"/>
+  <arg name="depth_std" default="0.03"/>
+  <arg name="depth_velocity_std" default="0.3"/>
+  <arg name="depth_process_noise" default="0.1"/>
+  <arg name="depth_zero_on_start" default="false"/>
+  <arg name="water_density" default="1000.0"/>
+  <arg name="surface_pressure" default="0.0"/>
+  <!-- Zero means load the saved reference, never auto-calibrate at startup. -->
+  <arg name="pressure_calibration_file" default="$(find dvl_odometry)/config/pressure_calibration.yaml"/>
+  <arg name="pressure_std" default="100.0"/>
+  <arg name="pressure_input" default="mavlink"/>
+  <arg name="mavlink_topic" default="/mavlink/from"/>
+  <arg name="pressure_message_id" default="137"/>
+  <arg name="pressure_sysid" default="1"/>
+  <arg name="pressure_compid" default="1"/>
+  <arg name="pressure_rate" default="10.0"/>
+  <arg name="request_pressure_rate" default="true"/>
+  <arg name="message_interval_service" default="/mavros/set_message_interval"/>
+
+  <group if="$(eval arg('selected_mode') == 'dvl_fused' and arg('depth_source') == 'pressure' and arg('publish_z'))">
+    <group if="$(eval {'mavlink': True, 'topic': False}[arg('pressure_input')])">
+      <node name="dvl_pressure" pkg="dvl_odometry" type="mavros_pressure_node.py" output="screen" required="true">
+        <param name="mavlink_topic" value="$(arg mavlink_topic)"/>
+        <param name="pressure_topic" value="$(arg depth_topic)"/>
+        <param name="message_id" value="$(arg pressure_message_id)"/>
+        <param name="sysid" value="$(arg pressure_sysid)"/>
+        <param name="compid" value="$(arg pressure_compid)"/>
+        <param name="pressure_rate" value="$(arg pressure_rate)"/>
+        <param name="pressure_std" value="$(arg pressure_std)"/>
+        <param name="request_pressure_rate" value="$(arg request_pressure_rate)"/>
+        <param name="message_interval_service" value="$(arg message_interval_service)"/>
+      </node>
+    </group>
+  </group>
+
   <node name="dvl_velocity_node" pkg="dvl_odometry" type="dvl_velocity_node.py" output="screen" required="true">
     <param name="ip" value="$(arg ip)"/>
     <param name="port" value="$(arg port)"/>
@@ -60,6 +98,17 @@
       <param name="angular_timeout" value="$(arg angular_timeout)"/>
       <param name="angular_filter_tau" value="$(arg angular_filter_tau)"/>
       <param name="angular_max_rate" value="$(arg angular_max_rate)"/>
+      <param name="depth_source" value="$(arg depth_source)"/>
+      <param name="depth_topic" value="$(arg depth_topic)"/>
+      <param name="depth_timeout" value="$(arg depth_timeout)"/>
+      <param name="depth_std" value="$(arg depth_std)"/>
+      <param name="depth_velocity_std" value="$(arg depth_velocity_std)"/>
+      <param name="depth_process_noise" value="$(arg depth_process_noise)"/>
+      <param name="depth_zero_on_start" value="$(arg depth_zero_on_start)"/>
+      <param name="water_density" value="$(arg water_density)"/>
+      <param name="surface_pressure" value="$(arg surface_pressure)"/>
+      <param name="pressure_calibration_file" value="$(arg pressure_calibration_file)"/>
+      <param name="pressure_std" value="$(arg pressure_std)"/>
     </node>
   </group>
 
