@@ -23,8 +23,8 @@
   <!-- T rounds to whole control intervals. V is the PEAK horizontal speed.
        Ax=V*T/(2*pi*sqrt(1+4*ratio^2)); Ay=ratio*Ax. No end-of-lap braking.
        World depth and initial tangent come from the actual starting pose. -->
-  <arg name="episode_len_s" default="20.0"/>
-  <arg name="ref_speed" default="1.0"/>
+  <arg name="episode_len_s" default="50.0"/>
+  <arg name="ref_speed" default="0.5"/>
   <arg name="figure8_ratio" default="0.4"/>
 
   <arg name="dof_cmd_topic" default="/dof_cmd"/>
