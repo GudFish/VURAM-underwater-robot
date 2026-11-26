@@ -45,6 +45,9 @@
   <arg name="dvl_mode" default="dvl_fused"/>
   <arg name="dvl_odom_rate" default="20.0"/>
   <arg name="dvl_timeout" default="1.0"/>
+  <!-- 布尔标志消抖：connected/velocity_valid 等短暂翻转（偶发坏 ping）
+       在 debounce 秒内恢复不判故障；持续超过才终止采集。0 = 恢复旧行为。 -->
+  <arg name="dvl_debounce" default="0.5"/>
   <arg name="odom_topic" default="$(eval {'mavros': '/mavros/local_position/odom', 'dvl': '/dvl/odom'}[arg('odom_source')])"/>
   <!-- FC rates are configured by the shared AUV_ctrl_6dof.launch backend.
        Controllers independently verify actual odometry and IMU readiness. -->
@@ -101,6 +104,7 @@
     <param name="odom_source" value="$(arg odom_source)"/>
     <param name="dvl_mode" value="$(arg dvl_mode)"/>
     <param name="dvl_timeout" value="$(arg dvl_timeout)"/>
+    <param name="dvl_debounce" value="$(arg dvl_debounce)"/>
     <param name="odom_topic" value="$(arg odom_topic)"/>
     <param name="check_mavros_imu" value="$(arg check_mavros_imu)"/>
     <param name="imu_topic" value="$(arg imu_topic)"/>

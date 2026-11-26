@@ -18,16 +18,28 @@ class DvlHealth:
     deliberately does not require device dead-reckoning messages. Device fusion
     additionally requires a valid angular velocity estimate, so unknown zero
     values cannot enter tracking as if they were measured stationary motion.
+
+    Boolean flags (connected/resetting/velocity_valid/...) are debounced after
+    arming: an occasional bad ping (bubbles, wake) flips ``velocity_valid``
+    False for one or two samples without data loss, because dead reckoning
+    bridges the gap; only an invalid state that *persists* for ``debounce``
+    seconds latches a fault. Pre-arm checks stay immediate, so startup simply
+    waits until the DVL settles. Sample staleness timeouts remain the
+    independent, always-on guard for actual data loss.
     """
 
     MODES = ('dvl_raw', 'dvl_fused', 'mavros_fused')
 
-    def __init__(self, mode='dvl_fused', timeout=1., now=time.monotonic):
+    def __init__(self, mode='dvl_fused', timeout=1., now=time.monotonic,
+                 debounce=.5):
         if mode not in self.MODES:
             raise ValueError('unknown DVL mode: {}'.format(mode))
         self.timeout = float(timeout)
         if not math.isfinite(self.timeout) or self.timeout <= 0:
             raise ValueError('DVL timeout must be positive and finite')
+        self.debounce = float(debounce)
+        if not math.isfinite(self.debounce) or self.debounce < 0:
+            raise ValueError('DVL debounce must be nonnegative and finite')
         if not callable(now):
             raise ValueError('DVL monotonic clock must be callable')
         self.mode = mode
@@ -38,6 +50,7 @@ class DvlHealth:
         self._flags = dict(connected=None, resetting=None,
                            velocity_valid=None, dr_valid=None,
                            angular_velocity_valid=None)
+        self._invalid_since = {}
         self._samples = dict(velocity=None, dr=None)
         self._sample_errors = dict(velocity=None, dr=None)
 
@@ -46,7 +59,9 @@ class DvlHealth:
             self._fault = reason
         return self._fault or reason
 
-    def _flag_reason(self):
+    def _flag_reason(self, now=None):
+        """Return the first failing flag reason; ``now`` enables post-arm
+        debounce (a failure must persist for ``debounce`` seconds)."""
         for name, desired, message in (
                 ('connected', True, 'DVL disconnected'),
                 ('resetting', False, 'DVL reset in progress'),
@@ -55,18 +70,27 @@ class DvlHealth:
             if value is None:
                 return 'waiting for DVL {} status'.format(name)
             if value != desired:
-                return message
+                if now is None or self._expired(name, now):
+                    return message
         if self.mode != 'mavros_fused':
             if self._flags['dr_valid'] is None:
                 return 'waiting for DVL dead-reckoning validity status'
-            if not self._flags['dr_valid']:
+            if not self._flags['dr_valid'] and (now is None or self._expired('dr_valid', now)):
                 return 'DVL dead-reckoning is invalid'
         if self.mode == 'dvl_fused':
             if self._flags['angular_velocity_valid'] is None:
                 return 'waiting for DVL angular velocity validity status'
-            if not self._flags['angular_velocity_valid']:
+            if not self._flags['angular_velocity_valid'] and (
+                    now is None or self._expired('angular_velocity_valid', now)):
                 return 'DVL angular velocity estimate is invalid'
         return None
+
+    def _expired(self, name, now):
+        """True once an invalid flag has persisted past the debounce window."""
+        since = self._invalid_since.setdefault(name, now)
+        if now - since >= self.debounce:
+            return True
+        return False
 
     def _update_flag(self, name, value, invalid_reason):
         with self._lock:
@@ -75,7 +99,9 @@ class DvlHealth:
             required = ((name != 'dr_valid' or self.mode != 'mavros_fused') and
                         (name != 'angular_velocity_valid' or self.mode == 'dvl_fused'))
             if invalid and required:
-                self._latch(invalid_reason)
+                self._invalid_since.setdefault(name, self._now())
+            else:
+                self._invalid_since.pop(name, None)
 
     def update_connected(self, value):
         self._update_flag('connected', value, 'DVL disconnected')
@@ -139,7 +165,9 @@ class DvlHealth:
                     raise ValueError('non-finite clock')
             except (TypeError, ValueError, OverflowError):
                 return self._latch('DVL health clock is non-finite/invalid')
-            reason = self._flag_reason()
+            # Post-arm flags are debounced; pre-arm checks stay immediate so
+            # startup simply waits for the DVL to settle.
+            reason = self._flag_reason(now if self._armed else None)
             if reason is not None:
                 return self._latch(reason)
             # ROS epoch timestamps can round exact timeout boundaries by a

@@ -191,7 +191,9 @@ def run_tracking_node(spec, episode_len_s, source_factory):
         raise ValueError('odom_source must be mavros or dvl')
     dvl_mode = rospy.get_param('~dvl_mode', 'dvl_fused')
     dvl_health = (DvlHealth(mode=dvl_mode, timeout=float(rospy.get_param('~dvl_timeout', 1.)),
-                            now=lambda: time.monotonic()) if odom_source == 'dvl' else None)
+                            now=lambda: time.monotonic(),
+                            debounce=float(rospy.get_param('~dvl_debounce', .5)))
+                  if odom_source == 'dvl' else None)
     learning_root = os.path.expanduser(rospy.get_param('~learning_root', '~/mujoco_auv_env'))
     storage_root = os.path.join(learning_root, 'data/vnd', 'lan' if transport_mode == 'lan' else '')
     model_root = rospy.get_param('~model_root', os.path.join(storage_root, 'models'))
