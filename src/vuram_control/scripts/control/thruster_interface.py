@@ -40,7 +40,7 @@ WRENCH_DOF_CHANNELS = (5, 6, 3, 2, 4)     # forward, lateral, throttle, roll, ya
 #   Y 取反（训练正=左 vs ArduSub 正=右）、N 取反（左转 vs 右转），
 #   其余同向。若实车某轴方向相反（如 roll 右舷下沉指令却左倾），
 #   只需把对应通道的 1 改为 -1（可通过 ~dof_signs 参数或 pd_gains.yaml 配置）。
-DEFAULT_DOF_SIGNS = (1.0, -1.0, 1.0, -1.0, 1.0, -1.0)   # pitch, roll, throttle, yaw, forward, lateral
+DEFAULT_DOF_SIGNS = (1.0, 1.0, 1.0, -1.0, 1.0, -1.0)   # pitch, roll, throttle, yaw, forward, lateral
 
 
 def _validate_dof_signs(signs):
