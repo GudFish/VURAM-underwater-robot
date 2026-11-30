@@ -1,4 +1,4 @@
-"""Real ROS/TCP/EKF regression tests, isolated from a running vehicle ROS master.
+"""Real ROS/TCP regression tests, isolated from a running vehicle ROS master.
 
 Run after catkin_make and sourcing devel/setup.bash:
   python3 -m pytest -q src/dvl_odometry/tests/test_ros_integration.py
@@ -153,8 +153,7 @@ def angular_known(message):
     return np.max(np.diag(angular_covariance(message))) < 1.e5
 
 
-@pytest.mark.parametrize('mode,minimum,maximum', [('dvl_raw', 4., 6.), ('dvl_fused', 18., 22.),
-                                                ('mavros_fused', 18., 22.)])
+@pytest.mark.parametrize('mode,minimum,maximum', [('dvl_raw', 4., 6.), ('dvl_fused', 18., 22.)])
 def test_real_mode_rates_and_body_velocity(rig_factory, mode, minimum, maximum):
     rig = rig_factory(mode)
     time.sleep(2.2)
@@ -196,114 +195,6 @@ def test_dvl_hold_reset_bad_packets_and_reconnect(rig_factory):
     rig.fault('sim_dropout')
     time.sleep(2.)
     assert rig.messages[-1].pose.pose.position.x > before_x+.25  # no automatic reconnect reset
-
-
-def test_mavros_inertial_outage_recovery_and_imu_gate(rig_factory):
-    rig = rig_factory('mavros_fused', sim_args=['speed:=0.2', 'acceleration:=0.05', 'yaw_rate:=0.0'])
-    time.sleep(1.)
-    initial = vector(rig.messages[-1])[0]
-    initial_cov = rig.messages[-1].pose.covariance[0]
-    rig.fault('sim_invalid', 2.5)
-    time.sleep(1.8)
-    assert vector(rig.messages[-1])[0] > initial+.045
-    assert rig.messages[-1].pose.covariance[0] > initial_cov
-    assert any('inertial dead reckoning' in s.message for s in rig.statuses('dvl/mavros_fused'))
-    time.sleep(1.3)
-    wait_for(lambda: rig.statuses('dvl/mavros_fused')[-1].level == 0, timeout=3.)
-    from std_srvs.srv import SetBool, Trigger
-    toggle = rig.rospy.ServiceProxy('/dvl_simulator/imu_enabled', SetBool)
-    assert toggle(False).success
-    time.sleep(.8)
-    count, tf_count = len(rig.messages), len(rig.transforms)
-    held_position = rig.messages[-1].pose.pose.position.x
-    time.sleep(.4)
-    assert len(rig.messages) == count and len(rig.transforms) == tf_count
-    assert toggle(True).success
-    wait_for(lambda: len(rig.messages) > count+3)
-    assert abs(rig.messages[-1].pose.pose.position.x-held_position) < .3
-    reset = rig.rospy.ServiceProxy('/dvl_odometry/reset', Trigger)
-    assert reset().success
-    stamp = rig.rospy.Time.now()
-    wait_for(lambda: rig.messages[-1].header.stamp > stamp)
-    assert abs(rig.messages[-1].pose.pose.position.x) < .15
-
-
-@pytest.mark.parametrize('stamp_offset', [.005, .015])
-def test_mavros_small_future_imu_continuity_and_outage_recovery(rig_factory, stamp_offset):
-    # Every IMU, including the startup and recovery samples, leads ROS time.
-    rig = rig_factory('mavros_fused', sim_args=['speed:=0.3', 'yaw_rate:=0.0',
-                                               'imu_stamp_offset:=%s' % stamp_offset])
-    wait_for(lambda: rig.statuses('dvl/mavros_fused') and
-             rig.statuses('dvl/mavros_fused')[-1].level == 0)
-    rig.messages.clear()
-    rig.diagnostics.clear()
-    time.sleep(1.5)
-    assert len(rig.messages) > 20
-    speeds = np.array([vector(message)[0] for message in rig.messages])
-    assert np.max(np.abs(speeds-.3)) < .08
-    assert len(rig.transforms) > 0
-    health = rig.statuses('dvl/mavros_fused')
-    assert health and all(status.level == 0 for status in health)
-
-    from std_srvs.srv import SetBool
-    toggle = rig.rospy.ServiceProxy('/dvl_simulator/imu_enabled', SetBool)
-    assert toggle(False).success
-    time.sleep(.8)
-    count, tf_count = len(rig.messages), len(rig.transforms)
-    held_position = rig.messages[-1].pose.pose.position.x
-    time.sleep(.3)
-    assert len(rig.messages) == count and len(rig.transforms) == tf_count
-    assert toggle(True).success
-    wait_for(lambda: len(rig.messages) > count+4)
-    assert abs(rig.messages[-1].pose.pose.position.x-held_position) < .3
-    wait_for(lambda: rig.statuses('dvl/mavros_fused')[-1].level == 0)
-
-
-def test_mavros_rejects_bad_imu_stamps_without_resetting_healthy_ekf(rig_factory):
-    rig = rig_factory('mavros_fused', sim_args=['speed:=0.3', 'yaw_rate:=0.0'])
-    wait_for(lambda: rig.statuses('dvl/mavros_fused') and
-             rig.statuses('dvl/mavros_fused')[-1].level == 0)
-    from sensor_msgs.msg import Imu
-    bad_imu = rig.rospy.Publisher('/mavros/imu/data', Imu, queue_size=10)
-    try:
-        wait_for(lambda: bad_imu.get_num_connections() > 0)
-        start = rig.rospy.Time.now().to_sec()
-        rig.diagnostics.clear()
-        # The simulator continues sending valid IMU at 100 Hz. Alternate
-        # future and late packets at 20 Hz on a second publisher, reproducing
-        # isolated timestamp faults without creating an actual IMU outage.
-        for index in range(60):
-            message = Imu()
-            message.header.stamp = rig.rospy.Time.now()+rig.rospy.Duration(2. if index % 2 else -2.)
-            message.header.frame_id = 'base_link'
-            message.orientation.w = 1.
-            message.linear_acceleration.z = 9.80665
-            message.orientation_covariance = np.diag([.03**2]*3).ravel().tolist()
-            message.angular_velocity_covariance = np.diag([.01**2]*3).ravel().tolist()
-            message.linear_acceleration_covariance = np.diag([.1**2]*3).ravel().tolist()
-            bad_imu.publish(message)
-            time.sleep(.05)
-        samples = [message for message in rig.messages if message.header.stamp.to_sec() > start+.25]
-        assert len(samples) > 20
-        # Repeated SetPose recovery resets twist towards zero. Check motion
-        # continuity instead of imposing hard scheduler or publication gaps.
-        speeds = np.array([vector(message)[0] for message in samples])
-        assert speeds.min() > .2
-        assert np.max(np.abs(speeds-.3)) < .08
-        health = rig.statuses('dvl/mavros_fused')
-        assert health and all(status.level == 0 for status in health)
-    finally:
-        bad_imu.unregister()
-
-
-@pytest.mark.parametrize('roll,pitch', [(0., 0.), (.2, -.3)])
-def test_ekf_stationary_gravity_compensation(rig_factory, roll, pitch):
-    rig = rig_factory('mavros_fused', sim_args=['speed:=0.0', 'yaw_rate:=0.0',
-                                              'roll:=%s' % roll, 'pitch:=%s' % pitch])
-    time.sleep(2.)
-    assert np.linalg.norm(vector(rig.messages[-1])) < .03
-    p = rig.messages[-1].pose.pose.position
-    assert np.linalg.norm([p.x, p.y, p.z]) < .08
 
 
 def test_dvl_fused_low_rate_only_follows_device_reports(rig_factory):
@@ -408,30 +299,6 @@ def test_dvl_raw_keeps_angular_velocity_unknown(rig_factory):
     time.sleep(.5)
     assert all(not angular_known(message) for message in rig.messages)
     assert all(np.array_equal(angular_vector(message), np.zeros(3)) for message in rig.messages)
-
-
-def test_mavros_waits_for_first_valid_dvl_measurement(rig_factory):
-    # Unit of motion is irrelevant: simulator water-tracking reports must never
-    # initialize a bottom-relative EKF. Start normally, then restart only the
-    # driver/estimator while water tracking is enabled.
-    rig = rig_factory('mavros_fused')
-    for process in rig.processes[1:]:
-        os.killpg(process.pid, signal.SIGINT)
-        process.wait(timeout=12)
-    rig.messages.clear()
-    with socket.create_connection(('127.0.0.1', rig.port), timeout=2.) as sock:
-        sock.sendall(b'{"command":"set_config","parameters":{"range_mode":"wt"}}\n')
-        time.sleep(.1)
-    rig.start('restart-water-track', ['roslaunch', 'dvl_odometry', 'dvl_odometry.launch',
-                                      'mode:=mavros_fused', 'ip:=127.0.0.1',
-                                      'port:=%d' % rig.port, 'reset_on_start:=false', 'depth_source:=none'])
-    time.sleep(2.)
-    assert len(rig.messages) == 0
-    assert any('waiting for fresh IMU' in s.message for s in rig.statuses('dvl/mavros_fused'))
-    with socket.create_connection(('127.0.0.1', rig.port), timeout=2.) as sock:
-        sock.sendall(b'{"command":"set_config","parameters":{"range_mode":"auto"}}\n')
-        time.sleep(.1)
-    wait_for(lambda: len(rig.messages) > 5)
 
 
 class PressureStream:

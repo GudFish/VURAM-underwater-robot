@@ -39,7 +39,7 @@ class ConstantPolicy:
 @pytest.fixture
 def tracking(monkeypatch, tmp_path):
     """Install a finite deterministic runtime; no rospy timer or socket runs."""
-    def run(controller_kind='policy', source='dvl', mode='mavros_fused',
+    def run(controller_kind='policy', source='dvl', mode='dvl_fused',
             startup_hold='velocity_valid', valid_at=.4,
             fault=None, fault_after=2, save_data=False):
         callbacks, subscriptions = {}, {}
@@ -208,7 +208,7 @@ def tracking(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize('controller_kind', ['policy', 'pd'])
-@pytest.mark.parametrize('mode', ['mavros_fused', 'dvl_raw', 'dvl_fused'])
+@pytest.mark.parametrize('mode', ['dvl_raw', 'dvl_fused'])
 @pytest.mark.parametrize('startup_hold', [
     'connected', 'resetting', 'velocity_valid', 'velocity_missing',
 ])
@@ -228,10 +228,7 @@ def test_dvl_readiness_holds_neutral_then_tracks_across_laps(tracking, controlle
         # Terminal state uses a controller inference without issuing an action.
         assert result.controller.valids == [0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0]
     dr_topics = {'/dvl/dr_valid', '/dvl/dead_reckoning'}
-    if mode == 'mavros_fused':
-        assert not dr_topics.intersection(result.subscriptions)
-    else:
-        assert dr_topics.issubset(result.subscriptions)
+    assert dr_topics.issubset(result.subscriptions)
     assert ('/dvl/angular_velocity_valid' in result.subscriptions) == (mode == 'dvl_fused')
 
 
@@ -257,9 +254,8 @@ def test_device_fusion_waits_for_valid_angular_velocity_before_tracking(
 
 @pytest.mark.parametrize('controller_kind', ['policy', 'pd'])
 @pytest.mark.parametrize('mode,fault', [
-    ('mavros_fused', 'velocity_valid'), ('dvl_raw', 'velocity_valid'),
-    ('dvl_fused', 'velocity_valid'), ('mavros_fused', 'connected'),
-    ('mavros_fused', 'resetting'), ('dvl_raw', 'dr_valid'),
+    ('dvl_raw', 'velocity_valid'), ('dvl_fused', 'velocity_valid'),
+    ('dvl_fused', 'connected'), ('dvl_fused', 'resetting'), ('dvl_raw', 'dr_valid'),
     ('dvl_fused', 'dr_valid'), ('dvl_fused', 'angular_velocity_valid'),
 ])
 def test_transient_dvl_fault_latches_despite_healthy_high_rate_odometry(
@@ -282,7 +278,7 @@ def test_mavros_source_does_not_subscribe_or_wait_for_dvl(tracking, controller_k
 
 
 @pytest.mark.parametrize('controller_kind', ['policy', 'pd'])
-@pytest.mark.parametrize('mode', ['mavros_fused', 'dvl_raw', 'dvl_fused'])
+@pytest.mark.parametrize('mode', ['dvl_raw', 'dvl_fused'])
 def test_dvl_velocity_timeout_stops_even_when_fused_odometry_keeps_updating(
         tracking, controller_kind, mode):
     result = tracking(controller_kind=controller_kind, mode=mode, fault='velocity_timeout')

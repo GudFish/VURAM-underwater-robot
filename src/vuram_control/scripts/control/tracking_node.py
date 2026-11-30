@@ -227,9 +227,7 @@ def run_tracking_node(spec, episode_len_s, source_factory):
     if not np.isfinite(odom_timeout) or odom_timeout <= 0:
         raise ValueError('odom_timeout must be positive and finite')
     odom_stream = StreamMonitor('odometry', window=window)
-    check_imu = rospy.get_param('~check_mavros_imu',
-                                odom_topic.endswith('/local_position/odom') or
-                                (odom_source == 'dvl' and dvl_mode == 'mavros_fused'))
+    check_imu = rospy.get_param('~check_mavros_imu', odom_topic.endswith('/local_position/odom'))
     imu_stream = StreamMonitor('MAVROS IMU', window=window) if check_imu else None
     reloader = writer = thrusters = pose = viz = watchdog = None
     subscribers = []
@@ -262,12 +260,11 @@ def run_tracking_node(spec, episode_len_s, source_factory):
             subscribers.append(rospy.Subscriber('/dvl/velocity', TwistWithCovarianceStamped,
                                lambda msg: dvl_health.update_velocity(
                                    msg.header.stamp.to_sec(), time.monotonic()), queue_size=10))
-            if dvl_mode != 'mavros_fused':
-                subscribers.append(rospy.Subscriber('/dvl/dr_valid', Bool,
-                                   lambda msg: dvl_health.update_dr_valid(msg.data), queue_size=10))
-                subscribers.append(rospy.Subscriber('/dvl/dead_reckoning', PoseWithCovarianceStamped,
-                                   lambda msg: dvl_health.update_dr(
-                                       msg.header.stamp.to_sec(), time.monotonic()), queue_size=10))
+            subscribers.append(rospy.Subscriber('/dvl/dr_valid', Bool,
+                               lambda msg: dvl_health.update_dr_valid(msg.data), queue_size=10))
+            subscribers.append(rospy.Subscriber('/dvl/dead_reckoning', PoseWithCovarianceStamped,
+                               lambda msg: dvl_health.update_dr(
+                                   msg.header.stamp.to_sec(), time.monotonic()), queue_size=10))
             if dvl_mode == 'dvl_fused':
                 subscribers.append(rospy.Subscriber('/dvl/angular_velocity_valid', Bool,
                                    lambda msg: dvl_health.update_angular_velocity_valid(msg.data), queue_size=10))

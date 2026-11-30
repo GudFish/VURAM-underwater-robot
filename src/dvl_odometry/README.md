@@ -1,4 +1,4 @@
-# Water Linked DVL A50：速度驱动与三种里程计
+# Water Linked DVL A50：速度驱动与两种里程计
 
 ROS1 Noetic / Python 3。默认连接 `192.168.1.95:16171`，每套 launch 仅建立一个 TCP 连接。
 
@@ -18,7 +18,6 @@ ROS1 Noetic / Python 3。默认连接 `192.168.1.95:16171`，每套 launch 仅�
 ## 安装与启动
 
 ```bash
-sudo apt-get install ros-noetic-robot-localization
 cd /home/lhy/ardupilot_ws
 catkin_make --only-pkg-with-deps dvl_odometry
 source devel/setup.bash
@@ -29,15 +28,12 @@ rosrun dvl_odometry calibrate_pressure.py --message-id 137
 roslaunch dvl_odometry dvl_odometry.launch
 # 原生内置里程计，约 5 Hz
 roslaunch dvl_odometry dvl_odometry.launch mode:=dvl_raw
-# MAVROS IMU + DVL 速度 EKF，20 Hz；需另行启动 MAVROS
-roslaunch dvl_odometry dvl_odometry.launch mode:=mavros_fused
 ```
 
 | mode | 输入/算法 | 发布行为 |
 |---|---|---|
 | `dvl_raw` | 内置位置、姿态直接转换；线速度取新鲜 DVL 速度 | 每份有效 DR 发布一次，约 5 Hz；忽略 `odom_rate` |
 | `dvl_fused`（默认） | DR 水平位置/姿态 + 速度外推；压力深度独立约束 z；相邻 DR 姿态估计体角速度 | `odom_rate>5` 时定频预测；`odom_rate<=5` 时仅对 DR 限频 |
-| `mavros_fused` | `robot_localization` EKF，DVL 三轴速度 + MAVROS 姿态/角速度/加速度 | 固定 20 Hz；不融合相关的 DVL 内置位姿 |
 
 `dvl_fused` 默认启用压力深度输入；必须先保存水面压力标定，没有健康压力数据时等待。
 如需完全保留原先的 DVL 三轴行为，可设置 `depth_source:=none`。
@@ -45,13 +41,13 @@ DVL 水平外推的高频帧会短时保持最近有效速度，不能观测量�
 20 Hz 发布率不等于 20 Hz 声学量测率。协方差按速度、姿态误差和过程噪声传播，同一速度样本的不确定度不因提高发布率而虚假缩小。
 
 `policy_deploy.launch` 和 `pd_deploy.launch` 在 `odom_source:=dvl` 时也默认
-使用 `dvl_fused`。需要飞控 IMU 融合时显式设置 `dvl_mode:=mavros_fused`。
+使用 `dvl_fused`；也可选择直接输出设备 DR 的 `dvl_raw`。
 
 四个现有入口 `AUV_ctrl_custom.launch`、`AUV_ctrl_6dof.launch`、`AUV_ctrl_thruster.launch`、
 `policy_goal_deploy.launch` 均支持 `dvl_mode`、`dvl_odom_rate`，例如：
 
 ```bash
-roslaunch vuram_control AUV_ctrl_custom.launch odom_source:=dvl dvl_mode:=mavros_fused
+roslaunch vuram_control AUV_ctrl_custom.launch odom_source:=dvl dvl_mode:=dvl_fused
 # 仅增加 DVL 话题，保留原有 MAVROS TF：
 roslaunch vuram_control AUV_ctrl_custom.launch use_dvl:=true dvl_mode:=dvl_raw
 ```
@@ -71,7 +67,7 @@ roslaunch vuram_control AUV_ctrl_custom.launch use_dvl:=true dvl_mode:=dvl_raw
 | `/dvl/altitude` | `sensor_msgs/Range` | 对底高度，m |
 | `/dvl/fom` | `std_msgs/Float32` | 速度优度，m/s |
 | `/dvl/connected`、`/dvl/resetting` | `std_msgs/Bool` | 连接/重置状态，锁存 |
-| `/diagnostics` | `diagnostic_msgs/DiagnosticArray` | 实际量测频率、发布上限、新鲜度、预测/惯性降级状态 |
+| `/diagnostics` | `diagnostic_msgs/DiagnosticArray` | 实际量测频率、发布上限、新鲜度及预测降级状态 |
 
 **迁移注意：旧版 `/dvl/velocity` 是 FRD；现在该话题是 FLU，原有 FRD 使用者应改订阅 `/dvl/velocity_raw`。**
 不发布无效/非有限速度；`velocity_water` 为对水速度，不作为对底量测送入估计器。
@@ -101,39 +97,29 @@ roslaunch vuram_control AUV_ctrl_custom.launch use_dvl:=true dvl_mode:=dvl_raw
 `policy_deploy.launch` 与 `pd_deploy.launch` 在 `dvl_fused` 下等待
 `/dvl/angular_velocity_valid=true` 才开始跟踪；运行中变 false 会回中停采，
 不会将未知角速度的零值当作实测静止。外部启动 DVL 时也须提供该话题。
-`dvl_raw` 不增加这项估计，角速度保持未知零值和大协方差；
-`mavros_fused` 的角速度仍来自 MAVROS IMU。
+`dvl_raw` 不增加这项估计，角速度保持未知零值和大协方差。
 
 A50 FRD → ROS FLU：位置/速度 `(x,-y,-z)`，姿态 `(roll,-pitch,-yaw)`，协方差 `S C Sᵀ`，`S=diag(1,-1,-1)`。
 安装航向偏置由 DVL 的 `mounting_rotation_offset` 对齐车体；主机不再施加该航向旋转，但 FRD→FLU 转换始终执行。
 **默认 DVL 输出轴已对齐车体，DVL 测量原点与 base_link 重合**；未补偿非零安装杆臂或任意安装倾角，实际安装须校准或增加外参处理。
-直接/DVL 融合的 `odom` 方向由 DVL 重置时刻定义；MAVROS 模式的 `odom` 原点为滤波启动位置，方向遵循 MAVROS ENU，不保证切换模式后沿用同一参考系。
+两种模式的 `odom` 方向均由 DVL 重置时刻定义。
 
 DVL 消息使用主机接收时间，不假定设备时钟同步；设备 `time_of_validity` 保留在诊断中。
-MAVROS 保留自身消息时间戳，不进行第二次 ENU/FLU 转换。真实系统应保证主机和 MAVROS 时间一致，网络/处理延时仍影响融合精度。
-IMU 允许最多 `imu_future_tolerance`（默认 0.02 秒）的轻微时间戳超前，
-接收校验、初始化、运行保护和恢复均使用同一容差；仍保留源时间戳交给 EKF，
-不改写为接收时间。超过容差的未来包仍丢弃，DVL 速度的时间校验不受此参数影响。
 
 ## 初始化、失锁、重置和 TF
 
-- DVL 两种模式等待有效内置位姿；`dvl_fused` 开启压力深度观测时加载已保存标定并等待首份有效深度。MAVROS 模式等待新鲜 IMU 和首次有效 DVL 速度，初始化前不发布全零里程计。
+- DVL 两种模式等待有效内置位姿；`dvl_fused` 开启压力深度观测时加载已保存标定并等待首份有效深度，初始化前不发布全零里程计。
 - DVL 融合在速度/姿态失效后停止水平外推，持有最后预测水平位置并增长不确定度；仍接受新内置位姿校正。压力数据可继续校正 z；深度、速度均过期时垂向也持位。直接模式无新量测即无新输出。
-- MAVROS 模式 DVL 失锁/断连后继续用 IMU 进行惯性推算，仍输出 20 Hz 并发出 WARN；位置误差会随惯性偏置、姿态误差和时间累积，没有绝对位置校正。恢复 DVL 后恢复速度校正，不清零位置。
-- MAVROS IMU 也失效时暂停公共 odom 和 TF。恢复时将 EKF 重新置于最后公开位姿、增加位置不确定度，速度重新估计；缺失区间不补积分，内部隐藏预测不会被直接公开。
-- 单条 IMU 坏包或超出容差的时间戳异常会被丢弃；最近健康 IMU 尚未超过 `imu_timeout` 时继续正常输出，不因孤立坏包反复重置 EKF。连续无健康输入、最近健康时间戳过期超过默认 0.5 秒仍暂停。拒绝日志显示 `header_age`（正值为延迟、负值为超前）、`last_good_age` 和 `future_tolerance`，用于区分频率不足与时钟问题。
-- `/mavros/imu/data` 必须包含有效姿态、角速度、加速度，frame 须为配置的 `robot_frame`。EKF 移除重力；输入协方差设有保守下限（姿态 0.03 rad、角速度 0.01 rad/s、加速度 0.1 m/s²）。航向是否受罗盘约束由 ArduSub AHRS/EKF 配置决定，本包不重复融合 `compass_hdg`。
-- ArduSub 的 `RAW_IMU`（27）为 MAVROS 提供加速度，只有姿态（31）和位置（32）不足以得到完整 IMU。`AUV_ctrl_6dof.launch` 的公共遥测节点会同时请求这三个流。若日志提示 `unavailable linear_acceleration_covariance`，检查 `/mavros/imu/data_raw` 是否持续发布，以及 `imu/data` 的加速度协方差首项是否为 -1；不可将缺失加速度的零值伪装成有效量测。独立启动 DVL 融合时需由自己的飞控链路配置这些流。
 
 | 服务 | 类型 | 行为 |
 |---|---|---|
-| `/dvl_odometry/reset` | `std_srvs/Trigger` | DVL 模式重置设备/预测；压力模式保留水面压力和真实水深；MAVROS 模式清零滤波位置、保留 ENU 姿态 |
-| `/dvl_driver/reset_dead_reckoning` | `std_srvs/Trigger` | 底层设备重置，不用于 MAVROS 滤波位置复位 |
+| `/dvl_odometry/reset` | `std_srvs/Trigger` | DVL 模式重置设备/预测；压力模式保留水面压力和真实水深 |
+| `/dvl_driver/reset_dead_reckoning` | `std_srvs/Trigger` | 底层设备重置；通常使用上层 reset 同步清空预测缓存 |
 | `/dvl_odometry/calibrate_gyro` | `std_srvs/Trigger` | 标定 A50 陀螺；设备须静止，最多等待 20 s |
 
 DVL 模式首次连接默认 reset 一次；重连不自动 reset。ACK 后丢弃至少 0.1 s 报告以等待硬件清零，不立即发布虚构零位姿。
 显式 reset 会改变局部参考系并使位置跳变；运行中的下游控制/滤波须相应处理。
-TF 默认 `publish_tf=false`；打开后仅所选模式广播 `odom→base_link`，EKF 内部 TF 始终关闭。
+TF 默认 `publish_tf=false`；打开后仅所选模式广播 `odom→base_link`。
 使用 `odom_source:=dvl` 的上层入口会关闭原有 MAVROS 定位 TF，避免双父节点。
 
 ## 压力深度与独立垂向融合
@@ -181,7 +167,7 @@ roslaunch dvl_odometry dvl_odometry.launch depth_source:=none
 **里程计启动时不再自动标定。** 默认从 `config/pressure_calibration.yaml` 读取已保存的水面压力 P0。
 仓库中的文件是 `surface_pressure: null` 的未标定模板，不是实测值；首次使用须先标定。
 文件缺失、未标定或无效时，压力融合节点会报错并退出，不会把水下压力误设为水面。
-`dvl_raw`、`mavros_fused`、`depth_source:=none` 和其他飞控高度输入不要求此文件。
+`dvl_raw`、`depth_source:=none` 和其他飞控高度输入不要求此文件。
 
 先启动 MAVROS，**将所选水压传感器的感压口置于水面并保持稳定**，然后手动执行：
 
@@ -264,16 +250,14 @@ DVL reset 保留 P0，默认 `depth_zero_on_start=false`，所以在水下 reset
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `mode` | `dvl_fused` | 三种模式之一，非法值启动时报错 |
+| `mode` | `dvl_fused` | 两种模式之一，非法值启动时报错 |
 | `ip` / `port` | `192.168.1.95` / `16171` | TCP 地址 |
 | `velocity_rate` | `0` | 有效速度发布上限 Hz；0 为原生事件发布 |
-| `odom_rate` | `20` | DVL 融合输出 Hz；直接模式忽略，MAVROS 固定 20 |
-| `vel_timeout` / `dr_timeout` / `imu_timeout` | `1.0` / `1.0` / `0.5` | 新鲜度秒数 |
+| `odom_rate` | `20` | DVL 融合输出 Hz；直接模式忽略 |
+| `vel_timeout` / `dr_timeout` | `1.0` / `1.0` | 新鲜度秒数 |
 | `angular_filter_tau` | `0.2` | `dvl_fused` 角速度低通时间常数，秒；0 关闭低通 |
 | `angular_max_rate` | `3.0` | `dvl_fused` 姿态差分最大可信角速度，rad/s，超过时丢弃估计 |
 | `angular_timeout` | `dr_timeout` | `dvl_fused` 相邻 DR 最大间隔和估计有效期，秒；不超过 `dr_timeout` |
-| `imu_topic` | `/mavros/imu/data` | 飞控融合姿态及惯性数据 |
-| `imu_future_tolerance` | `0.02` | 仅 IMU 允许的最大时间戳超前，秒；0 恢复严格拒绝未来包，不放宽过期限制 |
 | `odom_topic` | `/dvl/odom` | 公共里程计话题 |
 | `odom_frame` / `robot_frame` / `dvl_frame` | `odom` / `base_link` / `dvl_link` | 帧名称 |
 | `publish_tf` / `publish_z` | `false` / `true` | TF、位置 z；publish_z=false 仅将公开位置 z 压零 |
@@ -292,11 +276,9 @@ DVL reset 保留 P0，默认 `depth_zero_on_start=false`，所以在水下 reset
 ## 模拟与回归
 
 ```bash
-# 终端一；MAVROS 模式需 publish_imu=true。不得与真实 MAVROS 同话题同时运行。
-roslaunch dvl_odometry dvl_simulator.launch publish_imu:=true
-# 终端二
-roslaunch dvl_odometry dvl_odometry.launch ip:=127.0.0.1 mode:=mavros_fused
-# 现有 TCP 模拟器未提供压力；测试纯 DVL 融合时使用：
+# 终端一：启动 TCP 模拟器
+roslaunch dvl_odometry dvl_simulator.launch
+# 终端二：模拟器未提供压力，测试纯 DVL 融合时关闭压力输入：
 roslaunch dvl_odometry dvl_odometry.launch ip:=127.0.0.1 depth_source:=none
 rostopic hz /dvl/velocity
 rostopic hz /dvl/odom
@@ -309,7 +291,7 @@ roslaunch dvl_odometry dvl_simulator.launch publish_imu:=true speed:=0 yaw_rate:
 TCP 与 IMU 模拟器使用同一个确定性轨迹和时间原点；机体速度与世界位置分开计算，IMU 含正确重力及转弯向心加速度。
 默认模拟器按预设轨迹生成数据，不读取 SITL 的位置、姿态或控制指令。将其速度与
 SITL 的真实 IMU 融合时，两者可能描述不同运动，无法作为同一机器人的闭环定位验证。
-独立融合测试可使用上面的模拟 DVL 和模拟 IMU；此时应使用隔离的 ROS master，
+需要测试其他 IMU 使用者时，可保留上面的模拟 DVL 和模拟 IMU；此时应使用隔离的 ROS master，
 保持 `/mavros/imu/data` 只有模拟器实际发布消息。运行真实 MAVROS 的环境保持
 `publish_imu:=false`，不要直接叠加模拟 IMU。
 保留无需 rospy 的独立 TCP 程序：`rosrun dvl_odometry dvl_simulator.py`。
@@ -326,5 +308,5 @@ rosservice call /dvl_simulator/imu_enabled 'data: true'
 python3 -m pytest -q src/dvl_odometry/tests
 ```
 
-回归会启动独立端口的 ROS master、模拟器和真实 EKF，不连接飞控。
-真机验收还需在水中检查：实际速度/DR 频率、三轴速度符号、静止重力补偿、安装外参、失锁诊断、恢复底锁及 reset 后参考系变化；模拟测试不能代替水中精度测量。
+回归会启动独立端口的 ROS master 和模拟器，不连接飞控。
+真机验收还需在水中检查：实际速度/DR 频率、三轴速度符号、压力深度基准、安装外参、失锁诊断、恢复底锁及 reset 后参考系变化；模拟测试不能代替水中精度测量。

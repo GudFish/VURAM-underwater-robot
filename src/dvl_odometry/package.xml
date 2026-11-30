@@ -2,7 +2,7 @@
 <package format="2">
   <name>dvl_odometry</name>
   <version>0.0.0</version>
-  <description>Water Linked DVL A50 driver and three-mode odometry (TCP JSON API)</description>
+  <description>Water Linked DVL A50 driver, native and DVL-fused odometry (TCP JSON API)</description>
 
   <maintainer email="lhy@todo.todo">lhy</maintainer>
   <license>TODO</license>
@@ -12,7 +12,6 @@
   <exec_depend>python3-numpy</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
   <exec_depend>python3-rospkg</exec_depend>
-  <exec_depend>robot_localization</exec_depend>
   <exec_depend>mavros_msgs</exec_depend>
   <test_depend>rostest</test_depend>
   <test_depend>tf2_msgs</test_depend>

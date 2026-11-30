@@ -24,7 +24,6 @@ catkin_install_python(PROGRAMS
   scripts/mavros_pressure_node.py
   scripts/dvl_velocity_node.py
   scripts/dvl_fusion_node.py
-  scripts/mavros_dvl_fusion_node.py
   scripts/demos/mavros_imu_simulator.py
   scripts/dvl_odometry_node.py
   scripts/demos/dvl_simulator.py

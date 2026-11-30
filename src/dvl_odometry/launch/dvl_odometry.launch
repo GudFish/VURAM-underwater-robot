@@ -2,7 +2,7 @@
 <launch>
   <!-- One transport, exactly one odometry mode. Unknown mode raises an eval error. -->
   <arg name="mode" default="dvl_fused"/>
-  <arg name="selected_mode" value="$(eval {'dvl_raw': 'dvl_raw', 'dvl_fused': 'dvl_fused', 'mavros_fused': 'mavros_fused'}[arg('mode')])"/>
+  <arg name="selected_mode" value="$(eval {'dvl_raw': 'dvl_raw', 'dvl_fused': 'dvl_fused'}[arg('mode')])"/>
   <arg name="ip" default="192.168.1.95"/>
   <arg name="port" default="16171"/>
   <arg name="reconnect_min_delay" default="1.0"/>
@@ -24,9 +24,6 @@
   <arg name="angular_timeout" default="$(arg dr_timeout)"/>
   <arg name="angular_filter_tau" default="0.2"/>
   <arg name="angular_max_rate" default="3.0"/>
-  <arg name="imu_timeout" default="0.5"/>
-  <arg name="imu_future_tolerance" default="0.02"/>
-  <arg name="imu_topic" default="/mavros/imu/data"/>
 
   <!-- Only dvl_fused uses this independent vertical estimator. -->
   <arg name="depth_source" default="pressure"/>
@@ -83,54 +80,30 @@
     <param name="dr_timeout" value="$(arg dr_timeout)"/>
   </node>
 
-  <group unless="$(eval arg('selected_mode') == 'mavros_fused')">
-    <node name="dvl_odometry_node" pkg="dvl_odometry"
-          type="$(eval 'dvl_odometry_node.py' if arg('selected_mode') == 'dvl_raw' else 'dvl_fusion_node.py')"
-          output="screen" required="true">
-      <param name="odom_rate" value="$(arg odom_rate)"/>
-      <param name="publish_tf" value="$(arg publish_tf)"/>
-      <param name="publish_z" value="$(arg publish_z)"/>
-      <param name="odom_frame" value="$(arg odom_frame)"/>
-      <param name="robot_frame" value="$(arg robot_frame)"/>
-      <param name="odom_topic" value="$(arg odom_topic)"/>
-      <param name="vel_timeout" value="$(arg vel_timeout)"/>
-      <param name="dr_timeout" value="$(arg dr_timeout)"/>
-      <param name="angular_timeout" value="$(arg angular_timeout)"/>
-      <param name="angular_filter_tau" value="$(arg angular_filter_tau)"/>
-      <param name="angular_max_rate" value="$(arg angular_max_rate)"/>
-      <param name="depth_source" value="$(arg depth_source)"/>
-      <param name="depth_topic" value="$(arg depth_topic)"/>
-      <param name="depth_timeout" value="$(arg depth_timeout)"/>
-      <param name="depth_std" value="$(arg depth_std)"/>
-      <param name="depth_velocity_std" value="$(arg depth_velocity_std)"/>
-      <param name="depth_process_noise" value="$(arg depth_process_noise)"/>
-      <param name="depth_zero_on_start" value="$(arg depth_zero_on_start)"/>
-      <param name="water_density" value="$(arg water_density)"/>
-      <param name="surface_pressure" value="$(arg surface_pressure)"/>
-      <param name="pressure_calibration_file" value="$(arg pressure_calibration_file)"/>
-      <param name="pressure_std" value="$(arg pressure_std)"/>
-    </node>
-  </group>
-
-  <group if="$(eval arg('selected_mode') == 'mavros_fused')">
-    <node name="dvl_ekf" pkg="robot_localization" type="ekf_localization_node" output="screen" required="true">
-      <rosparam command="load" file="$(find dvl_odometry)/config/mavros_ekf.yaml"/>
-      <param name="odom_frame" value="$(arg odom_frame)"/>
-      <param name="world_frame" value="$(arg odom_frame)"/>
-      <param name="base_link_frame" value="$(arg robot_frame)"/>
-      <remap from="odometry/filtered" to="/dvl/ekf/odom"/>
-      <remap from="set_pose" to="/dvl/ekf/set_pose"/>
-    </node>
-    <node name="mavros_dvl_fusion_node" pkg="dvl_odometry" type="mavros_dvl_fusion_node.py" output="screen" required="true">
-      <param name="imu_topic" value="$(arg imu_topic)"/>
-      <param name="imu_timeout" value="$(arg imu_timeout)"/>
-      <param name="imu_future_tolerance" value="$(arg imu_future_tolerance)"/>
-      <param name="vel_timeout" value="$(arg vel_timeout)"/>
-      <param name="publish_tf" value="$(arg publish_tf)"/>
-      <param name="publish_z" value="$(arg publish_z)"/>
-      <param name="odom_frame" value="$(arg odom_frame)"/>
-      <param name="robot_frame" value="$(arg robot_frame)"/>
-      <param name="odom_topic" value="$(arg odom_topic)"/>
-    </node>
-  </group>
+  <node name="dvl_odometry_node" pkg="dvl_odometry"
+        type="$(eval 'dvl_odometry_node.py' if arg('selected_mode') == 'dvl_raw' else 'dvl_fusion_node.py')"
+        output="screen" required="true">
+    <param name="odom_rate" value="$(arg odom_rate)"/>
+    <param name="publish_tf" value="$(arg publish_tf)"/>
+    <param name="publish_z" value="$(arg publish_z)"/>
+    <param name="odom_frame" value="$(arg odom_frame)"/>
+    <param name="robot_frame" value="$(arg robot_frame)"/>
+    <param name="odom_topic" value="$(arg odom_topic)"/>
+    <param name="vel_timeout" value="$(arg vel_timeout)"/>
+    <param name="dr_timeout" value="$(arg dr_timeout)"/>
+    <param name="angular_timeout" value="$(arg angular_timeout)"/>
+    <param name="angular_filter_tau" value="$(arg angular_filter_tau)"/>
+    <param name="angular_max_rate" value="$(arg angular_max_rate)"/>
+    <param name="depth_source" value="$(arg depth_source)"/>
+    <param name="depth_topic" value="$(arg depth_topic)"/>
+    <param name="depth_timeout" value="$(arg depth_timeout)"/>
+    <param name="depth_std" value="$(arg depth_std)"/>
+    <param name="depth_velocity_std" value="$(arg depth_velocity_std)"/>
+    <param name="depth_process_noise" value="$(arg depth_process_noise)"/>
+    <param name="depth_zero_on_start" value="$(arg depth_zero_on_start)"/>
+    <param name="water_density" value="$(arg water_density)"/>
+    <param name="surface_pressure" value="$(arg surface_pressure)"/>
+    <param name="pressure_calibration_file" value="$(arg pressure_calibration_file)"/>
+    <param name="pressure_std" value="$(arg pressure_std)"/>
+  </node>
 </launch>

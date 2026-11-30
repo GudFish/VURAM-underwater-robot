@@ -14,8 +14,7 @@ class DvlHealth:
 
     ``now`` and receipt timestamps use the monotonic clock. Source timestamps
     and ``ros_now`` use the ROS clock. A true validity flag alone never counts
-    as a measurement. ``mavros_fused`` uses DVL velocity with IMU attitude and
-    deliberately does not require device dead-reckoning messages. Device fusion
+    as a measurement. Both modes require device dead-reckoning messages. Device fusion
     additionally requires a valid angular velocity estimate, so unknown zero
     values cannot enter tracking as if they were measured stationary motion.
 
@@ -28,7 +27,7 @@ class DvlHealth:
     independent, always-on guard for actual data loss.
     """
 
-    MODES = ('dvl_raw', 'dvl_fused', 'mavros_fused')
+    MODES = ('dvl_raw', 'dvl_fused')
 
     def __init__(self, mode='dvl_fused', timeout=1., now=time.monotonic,
                  debounce=.5):
@@ -72,11 +71,10 @@ class DvlHealth:
             if value != desired:
                 if now is None or self._expired(name, now):
                     return message
-        if self.mode != 'mavros_fused':
-            if self._flags['dr_valid'] is None:
-                return 'waiting for DVL dead-reckoning validity status'
-            if not self._flags['dr_valid'] and (now is None or self._expired('dr_valid', now)):
-                return 'DVL dead-reckoning is invalid'
+        if self._flags['dr_valid'] is None:
+            return 'waiting for DVL dead-reckoning validity status'
+        if not self._flags['dr_valid'] and (now is None or self._expired('dr_valid', now)):
+            return 'DVL dead-reckoning is invalid'
         if self.mode == 'dvl_fused':
             if self._flags['angular_velocity_valid'] is None:
                 return 'waiting for DVL angular velocity validity status'
@@ -96,8 +94,7 @@ class DvlHealth:
         with self._lock:
             self._flags[name] = bool(value)
             invalid = bool(value) if name == 'resetting' else not bool(value)
-            required = ((name != 'dr_valid' or self.mode != 'mavros_fused') and
-                        (name != 'angular_velocity_valid' or self.mode == 'dvl_fused'))
+            required = name != 'angular_velocity_valid' or self.mode == 'dvl_fused'
             if invalid and required:
                 self._invalid_since.setdefault(name, self._now())
             else:
@@ -129,8 +126,7 @@ class DvlHealth:
             except (TypeError, ValueError, OverflowError):
                 error = 'DVL {} has a non-finite/invalid timestamp'.format(name)
                 self._sample_errors[name] = error
-                if name == 'velocity' or self.mode != 'mavros_fused':
-                    self._latch(error)
+                self._latch(error)
                 return
             self._samples[name] = (stamp, received)
             self._sample_errors[name] = None
@@ -152,7 +148,7 @@ class DvlHealth:
     enable = arm
 
     def _required_samples(self):
-        return ('velocity',) if self.mode == 'mavros_fused' else ('velocity', 'dr')
+        return ('velocity', 'dr')
 
     def reason(self, now, ros_now):
         """Return a health failure or ``None``; armed failures never recover."""

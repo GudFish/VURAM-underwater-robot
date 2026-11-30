@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from control.dvl_health import DvlHealth
 
 
-def healthy(mode='mavros_fused', timeout=1.):
+def healthy(mode='dvl_raw', timeout=1.):
     gate = DvlHealth(mode=mode, timeout=timeout, now=lambda: 20.)
     gate.update_connected(True)
     gate.update_resetting(False)
@@ -28,19 +28,22 @@ def test_timeout_must_be_positive_and_finite(timeout):
         DvlHealth(timeout=timeout)
 
 
-def test_unknown_mode_is_rejected():
+@pytest.mark.parametrize('mode', ['odometry', 'mavros_fused'])
+def test_unknown_mode_is_rejected(mode):
     with pytest.raises(ValueError, match='unknown DVL mode'):
-        DvlHealth(mode='odometry')
+        DvlHealth(mode=mode)
 
 
 def test_waits_for_explicit_status_and_actual_sample():
-    gate = DvlHealth(mode='mavros_fused', now=lambda: 20.)
+    gate = DvlHealth(mode='dvl_raw', now=lambda: 20.)
     assert 'connected' in gate.reason(20., 100.)
     gate.update_connected(True)
     assert 'resetting' in gate.reason(20., 100.)
     gate.update_resetting(False)
     assert 'velocity_valid' in gate.reason(20., 100.)
     gate.update_velocity_valid(True)
+    gate.update_dr_valid(True)
+    gate.update_dr(100.)
     for _ in range(10):
         gate.update_velocity_valid(True)  # Cached Bool does not update sample age.
     assert 'actual DVL velocity sample' in gate.reason(20., 100.)
@@ -56,6 +59,7 @@ def test_startup_can_recover_without_arming():
     assert gate.reason(20., 100.) is None
     assert 'timeout' in gate.reason(22., 102.)
     gate.update_velocity(102., 22.)
+    gate.update_dr(102., 22.)
     assert gate.reason(22., 102.) is None
 
 
@@ -119,19 +123,6 @@ def test_device_modes_require_actual_fresh_valid_dead_reckoning(mode):
     assert 'dead-reckoning is invalid' in gate.reason(20., 100.)
 
 
-def test_mavros_mode_is_independent_of_device_dr():
-    gate = DvlHealth(mode='mavros_fused', now=lambda: 20.)
-    gate.update_connected(True)
-    gate.update_resetting(False)
-    gate.update_velocity_valid(True)
-    gate.update_velocity(100.)
-    assert gate.reason(20., 100.) is None
-    gate.arm()
-    gate.update_dr_valid(False)
-    gate.update_dr(float('nan'))
-    assert gate.reason(20., 100.) is None
-
-
 def test_default_device_fusion_waits_for_angular_velocity_validity():
     gate = DvlHealth(now=lambda: 20.)
     assert gate.mode == 'dvl_fused'
@@ -156,7 +147,7 @@ def test_transient_angular_velocity_fault_is_latched_in_device_fusion():
     assert 'angular velocity estimate is invalid' in gate.reason(20., 100.)
 
 
-@pytest.mark.parametrize('mode', ['mavros_fused', 'dvl_raw'])
+@pytest.mark.parametrize('mode', ['dvl_raw'])
 def test_other_modes_ignore_device_angular_velocity_validity(mode):
     gate = healthy(mode=mode)
     gate.arm()

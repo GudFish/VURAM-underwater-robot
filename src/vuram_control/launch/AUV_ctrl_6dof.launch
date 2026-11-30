@@ -30,11 +30,10 @@
   <arg name="dvl_odom_rate" default="20.0"/>
   <arg name="dvl_timeout" default="1.0"/>
   <arg name="odom_topic" default="$(eval {'mavros': '/mavros/local_position/odom', 'dvl': '/dvl/odom'}[arg('odom_source')])"/>
-  <arg name="imu_topic" default="/mavros/imu/data"/>
   <arg name="viz_frame_id" default="$(eval {'mavros': 'map', 'dvl': 'odom'}[arg('odom_source')])"/>
 
   <!-- Shared FC telemetry setup; controller nodes only verify actual rates. -->
-  <arg name="configure_mavros_rates" default="$(eval arg('odom_topic').endswith('/local_position/odom') or ((arg('use_dvl') or arg('odom_source') == 'dvl') and arg('dvl_mode') == 'mavros_fused'))"/>
+  <arg name="configure_mavros_rates" default="$(eval arg('odom_topic').endswith('/local_position/odom'))"/>
   <arg name="mavros_telemetry_rate" default="20.0"/>
   <arg name="message_interval_service" default="/mavros/set_message_interval"/>
   <arg name="wait_ready" default="true"/>
@@ -83,7 +82,6 @@
     <arg name="odom_rate" value="$(arg dvl_odom_rate)"/>
     <arg name="odom_topic" value="$(eval arg('odom_topic') if arg('odom_source') == 'dvl' else '/dvl/odom')"/>
     <arg name="odom_frame" value="$(eval arg('viz_frame_id') if arg('odom_source') == 'dvl' else 'odom')"/>
-    <arg name="imu_topic" value="$(arg imu_topic)"/>
     <arg name="vel_timeout" value="$(arg dvl_timeout)"/>
     <arg name="dr_timeout" value="$(arg dvl_timeout)"/>
     <arg name="publish_tf" value="$(eval arg('odom_source') == 'dvl')"/>

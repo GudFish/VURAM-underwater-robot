@@ -44,10 +44,10 @@ def test_default_has_one_mavros_bridge_and_shared_telemetry_node(expand, launch)
 
 
 @pytest.mark.parametrize('launch', ['AUV_ctrl_6dof.launch', 'policy_deploy.launch', 'pd_deploy.launch'])
-@pytest.mark.parametrize('mode, expected', [('dvl_fused', 0), ('mavros_fused', 1)])
-def test_device_only_mode_skips_fc_rates_and_imu_fusion_uses_shared_setup(expand, launch, mode, expected):
+@pytest.mark.parametrize('mode', ['dvl_raw', 'dvl_fused'])
+def test_dvl_modes_skip_fc_rates(expand, launch, mode):
     config, _ = expand(launch, 'odom_source:=dvl', 'dvl_mode:='+mode)
-    assert sum(node.name == 'mavros_telemetry' for node in config.nodes) == expected
+    assert not any(node.name == 'mavros_telemetry' for node in config.nodes)
     assert sum(node.name == 'dvl_velocity_node' for node in config.nodes) == 1
 
 

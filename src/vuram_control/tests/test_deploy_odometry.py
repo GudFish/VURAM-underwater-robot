@@ -68,27 +68,13 @@ def test_dvl_starts_device_fusion_and_switches_control_and_display(deployment):
         'dvl_fusion_node.py', 'dvl_velocity_node.py', 'mavros_pressure_node.py']
     assert params['/dvl_odometry_node/depth_source'] == 'pressure'
     assert params['/dvl_pressure/message_id'] == 137
-    assert not any(node.name == 'dvl_ekf' for node in config.nodes)
+    assert not any(node.package == 'robot_localization' for node in config.nodes)
     assert params['/dvl_velocity_node/ip'] == '192.168.1.95'
     assert params['/dvl_odometry_node/odom_rate'] == 20.
     assert params['/dvl_odometry_node/odom_topic'] == '/dvl/odom'
     assert params['/dvl_odometry_node/publish_tf'] is True
     assert not any(node.name == 'tf_baselink_map_node' for node in config.nodes)
     assert 'policy_eval_dvl.rviz' in node_named(config, 'rviz').args
-
-
-def test_explicit_mavros_fused_preserves_imu_inputs_and_rate_checks(deployment):
-    name, expand = deployment
-    config, params = expand('odom_source:=dvl', 'dvl_mode:=mavros_fused')
-    assert params['/' + name + '/check_mavros_imu'] is True
-    assert node_named(config, 'dvl_ekf').type == 'ekf_localization_node'
-    assert sorted(node.type for node in dvl_nodes(config)) == [
-        'dvl_velocity_node.py', 'mavros_dvl_fusion_node.py']
-    assert params['/dvl_ekf/frequency'] == 20.
-    assert params['/dvl_ekf/publish_tf'] is False
-    assert params['/mavros_dvl_fusion_node/odom_topic'] == '/dvl/odom'
-    assert params['/mavros_dvl_fusion_node/publish_tf'] is True
-    assert params['/mavros_dvl_fusion_node/imu_topic'] == params['/' + name + '/imu_topic']
 
 
 @pytest.mark.parametrize('mode,driver', [
@@ -110,31 +96,11 @@ def test_dvl_mode_ip_rate_and_topic_are_forwarded(deployment, mode, driver):
     assert not any(node.name == 'rviz' for node in config.nodes)
 
 
-def test_mavros_fused_dvl_mode_has_one_tf_owner(deployment):
-    name, expand = deployment
-    config, params = expand(
-        'odom_source:=dvl', 'dvl_mode:=mavros_fused', 'dvl_timeout:=1.5',
-        'imu_topic:=/vehicle/imu', 'viz_frame_id:=robot_odom')
-    assert node_named(config, 'mavros_dvl_fusion_node').type == 'mavros_dvl_fusion_node.py'
-    assert node_named(config, 'dvl_ekf').type == 'ekf_localization_node'
-    assert params['/mavros_dvl_fusion_node/publish_tf'] is True
-    assert params['/dvl_ekf/publish_tf'] is False
-    assert params['/mavros_dvl_fusion_node/odom_topic'] == params['/' + name + '/odom_topic']
-    assert params['/mavros_dvl_fusion_node/imu_topic'] == '/vehicle/imu'
-    assert params['/mavros_dvl_fusion_node/odom_frame'] == 'robot_odom'
-    assert params['/dvl_ekf/world_frame'] == 'robot_odom'
-    assert params['/' + name + '/dvl_timeout'] == 1.5
-    assert params['/dvl_velocity_node/vel_timeout'] == 1.5
-    assert params['/dvl_velocity_node/dr_timeout'] == 1.5
-    assert params['/mavros_dvl_fusion_node/vel_timeout'] == 1.5
-    assert not any(node.name == 'tf_baselink_map_node' for node in config.nodes)
-
-
 def test_external_dvl_driver_is_not_started_twice(deployment):
     name, expand = deployment
     config, params = expand('odom_source:=dvl', 'start_dvl:=false')
     assert not dvl_nodes(config)
-    assert not any(node.name == 'dvl_ekf' for node in config.nodes)
+    assert not any(node.package == 'robot_localization' for node in config.nodes)
     assert params['/' + name + '/odom_topic'] == '/dvl/odom'
     assert params['/' + name + '/viz_frame_id'] == 'odom'
     assert params['/' + name + '/check_mavros_imu'] is False
@@ -166,3 +132,10 @@ def test_unknown_odometry_source_is_rejected_during_launch_expansion(deployment)
     with pytest.raises((roslaunch.xmlloader.XmlParseException,
                         substitution_args.SubstitutionException, KeyError)):
         expand('odom_source:=dvll')
+
+
+def test_removed_dvl_flight_controller_fusion_mode_is_rejected(deployment):
+    _, expand = deployment
+    with pytest.raises((roslaunch.xmlloader.XmlParseException,
+                        substitution_args.SubstitutionException, KeyError)):
+        expand('odom_source:=dvl', 'dvl_mode:=mavros_fused')

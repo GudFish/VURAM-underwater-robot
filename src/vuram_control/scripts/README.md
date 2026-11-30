@@ -45,7 +45,7 @@ roslaunch vuram_control policy_deploy.launch odom_source:=dvl save_data:=false
 roslaunch vuram_control pd_deploy.launch odom_source:=dvl save_data:=false
 # 修改设备地址或融合方式，两种控制器使用相同参数
 roslaunch vuram_control pd_deploy.launch odom_source:=dvl \
-  dvl_ip:=192.168.1.95 dvl_mode:=mavros_fused save_data:=false
+  dvl_ip:=192.168.1.95 dvl_mode:=dvl_fused save_data:=false
 ```
 
 `dvl_ip` 默认 `192.168.1.95`，`dvl_mode` 默认 `dvl_fused`，用设备内置 DR
@@ -57,9 +57,6 @@ roslaunch vuram_control pd_deploy.launch odom_source:=dvl \
 位置和线速度仍按原有算法输出；未用该估计外推姿态。详细字段与参数见
 [`dvl_odometry/README.md`](../../dvl_odometry/README.md)。
 
-显式 `dvl_mode:=mavros_fused` 则融合 DVL 线速度与 MAVROS IMU 姿态、角速度、
-加速度，固定输出 20 Hz，公共基础节点请求 MAVROS 遥测频率，控制器验证实际 IMU 频率；角速度来自 IMU。
-默认 `dvl_fused` 不需要该 IMU 速率配置。
 `dvl_raw` 仍不估计角速度，未知值发布为零并配大协方差。
 `dvl_raw` 直接输出约 5 Hz 的设备 DR，不能满足当前默认 20 Hz 控制所需的
 启动门控，即使调高 `dvl_odom_rate` 也不会提高原始模式频率。
@@ -122,7 +119,7 @@ TF 及标准 `/dvl/connected`、`/dvl/resetting`、`/dvl/velocity_valid`、`/dvl
 `RAW_IMU`（27）、`ATTITUDE_QUATERNION`（31）和 `LOCAL_POSITION_NED`（32），
 自身不发布控制命令。ArduSub 的 RAW_IMU 为 MAVROS 的 `/mavros/imu/data` 补充
 真实加速度；仅提高姿态消息频率不能使加速度变为有效。
-默认在使用 MAVROS 定位或 `mavros_fused` 时启用，`dvl_fused` 不需要该节点。
+默认在使用 MAVROS 定位时启用，两种 DVL 模式不需要该节点。
 修改此基础 launch 的默认遥测频率即可同时作用于两个部署入口；直接运行基础入口
 时也可使用 `mavros_telemetry_rate:=30.0` 覆盖。
 
