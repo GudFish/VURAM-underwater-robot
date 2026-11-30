@@ -3,13 +3,12 @@
 
 订阅 RViz "2D Nav Goal" 工具发布的 /move_base_simple/goal，从机器人当前
 位姿+速度规划一条三次 Hermite 平滑轨迹（时间轴由期望速度近似确定），
-以 20 Hz 发布瞬时参考（nav_msgs/Odometry：位置+姿态+速度+w_z）供策略
+以 20 Hz 发布瞬时参考（nav_msgs/Odometry：位置+姿态+世界系速度+w_z）供策略或 PD
 节点跟踪（ref_source:=external 模式）。到达终点后持续发布恒定的终点
 参考（无限期保持）；运动中收到新目标时从当前位姿+速度无缝重规划。
 深度 z 保持规划时刻的当前深度（忽略目标 z）。
 
-注意：规划器死亡时策略会冻结在最后一条参考消息上（收敛到该点保持）；
-推进器链路的 1 s 看门狗仍兜底 PWM。
+部署入口将规划器设为 required；参考超时或定位失效时，共用控制器回中停机。
 """
 import sys
 from pathlib import Path
@@ -43,6 +42,7 @@ class GoalPlannerNode(object):
         self.publish_rate = float(rospy.get_param('~publish_rate', 20.0))
         self.viz_topic = rospy.get_param('~viz_topic', '/planning/path_array')
         self.viz_frame_id = rospy.get_param('~viz_frame_id', 'map')
+        self.enable_viz = rospy.get_param('~enable_viz', True)
         self.min_duration = float(rospy.get_param('~min_duration', 0.5))
         self.max_duration = float(rospy.get_param('~max_duration', 180.0))
         self.hold_dist = float(rospy.get_param('~hold_dist', 0.05))
@@ -94,6 +94,13 @@ class GoalPlannerNode(object):
         if self._odom_msg is None:
             rospy.logwarn('goal received before first odom; ignored')
             return
+        if msg.header.frame_id != self.viz_frame_id:
+            rospy.logwarn('goal frame %r differs from planning frame %r; ignored',
+                          msg.header.frame_id, self.viz_frame_id)
+            return
+        if not np.isfinite([msg.pose.position.x, msg.pose.position.y]).all():
+            rospy.logwarn('nonfinite goal position; ignored')
+            return
         odom = self._odom_msg
         pos = np.array([odom.pose.pose.position.x,
                         odom.pose.pose.position.y,
@@ -120,7 +127,8 @@ class GoalPlannerNode(object):
             hold_dist=self.hold_dist)
         self._traj_t0 = rospy.Time.now()
         self._build_viz()
-        self.viz_pub.publish(self._viz_ma)
+        if self.enable_viz:
+            self.viz_pub.publish(self._viz_ma)
         rospy.loginfo('new goal (%.2f, %.2f): dist=%.2f m, T=%.2f s, '
                       'start speed=%.2f m/s',
                       goal_pos[0], goal_pos[1],
@@ -212,7 +220,7 @@ class GoalPlannerNode(object):
         self._viz_ma = ma
 
     def _viz_tick(self, _event):
-        if self._traj is not None and self._viz_ma.markers:
+        if self.enable_viz and self._traj is not None and self._viz_ma.markers:
             self._viz_ma.markers[0].header.stamp = rospy.Time.now()
             self._viz_ma.markers[1].header.stamp = rospy.Time.now()
             self.viz_pub.publish(self._viz_ma)

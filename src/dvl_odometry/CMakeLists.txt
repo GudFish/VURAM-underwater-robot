@@ -20,6 +20,7 @@ catkin_package(
 catkin_python_setup()
 
 catkin_install_python(PROGRAMS
+  scripts/dvl_to_mavros_node.py
   scripts/calibrate_pressure.py
   scripts/mavros_pressure_node.py
   scripts/dvl_velocity_node.py

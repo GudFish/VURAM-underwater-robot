@@ -1,4 +1,4 @@
-"""ROS lifecycle and wall-clock guards for continuous real-robot collection."""
+"""Shared ROS lifecycle and wall-clock guards for collection and goal tracking."""
 from contextlib import ExitStack
 import os
 import threading
@@ -17,6 +17,7 @@ from trajectory.figure8 import FixedFigure8
 from control.state import PoseState
 from control.dvl_health import DvlHealth
 from control.control_timing import ControlTiming
+from control.external_tracking import ExternalReference, ExternalTracker
 from control.thruster_interface import ThrusterInterface
 from control.telemetry import StreamMonitor
 from control.mavros_startup import wait_for_parameter_list
@@ -183,13 +184,17 @@ class StaticControllerSource:
 
 
 def run_tracking_node(spec, episode_len_s, source_factory):
-    """Run an anchored figure8; controller sources supply prepared controllers.
+    """Run figure8 collection or continuous external reference tracking.
 
-    Network I/O and H5 writes remain outside the control thread. Test mode
-    keeps control, lap boundaries and policy updates, without creating a writer
-    or accumulating episode arrays.
+    Network I/O and H5 writes remain outside the control thread. Figure8 test
+    mode keeps lap boundaries and policy updates without writing episodes.
+    External tracking keeps one controller and continuous history until exit.
     """
 
+    ref_source = rospy.get_param('~ref_source', 'collect')
+    if ref_source not in ('collect', 'external'):
+        raise ValueError('ref_source must be collect or external')
+    external = ref_source == 'external'
     transport_mode = rospy.get_param('~transport_mode', 'local')
     if transport_mode not in ('local', 'lan'):
         raise ValueError('transport_mode must be local or lan')
@@ -206,15 +211,19 @@ def run_tracking_node(spec, episode_len_s, source_factory):
     model_root = rospy.get_param('~model_root', os.path.join(storage_root, 'models'))
     data_dir = rospy.get_param('~data_dir', os.path.join(
         storage_root, 'outbox' if transport_mode == 'lan' else 'inbox'))
-    save_data = rospy.get_param('~save_data', True)
+    save_data = rospy.get_param('~save_data', not external)
     if not isinstance(save_data, bool):
         raise ValueError('save_data must be a boolean')
+    if external and save_data:
+        raise ValueError('external goal tracking requires save_data=false; H5 collection uses ref_source=collect')
     contract = TrainingContract(learning_root)
     speed = float(rospy.get_param('~ref_speed', .5))
     ratio = float(rospy.get_param('~figure8_ratio', .6))
+    z_offset = float(rospy.get_param('~ref_z_offset', 0.))
     # Validate geometry/configuration before opening any command publisher.
-    FixedFigure8(np.r_[np.zeros(6), [1., 0., 0., 0.], np.zeros(3)],
-                 episode_len_s, speed, ratio, spec['dt'])
+    if not external:
+        FixedFigure8(np.r_[np.zeros(6), [1., 0., 0., 0.], np.zeros(3)],
+                     episode_len_s, speed, ratio, spec['dt'], z_offset=z_offset)
     odom_topic = rospy.get_param('~odom_topic', '/mavros/local_position/odom')
     state_metadata = dict(odom_source=odom_source, odom_topic=odom_topic,
                           angular_velocity_source=('dvl_dr_quaternion_difference_lowpass'
@@ -229,7 +238,7 @@ def run_tracking_node(spec, episode_len_s, source_factory):
     odom_stream = StreamMonitor('odometry', window=window)
     check_imu = rospy.get_param('~check_mavros_imu', odom_topic.endswith('/local_position/odom'))
     imu_stream = StreamMonitor('MAVROS IMU', window=window) if check_imu else None
-    reloader = writer = thrusters = pose = viz = watchdog = None
+    reloader = writer = thrusters = pose = viz = watchdog = reference_source = None
     subscribers = []
     try:
         reloader = source_factory(contract, model_root)
@@ -240,6 +249,11 @@ def run_tracking_node(spec, episode_len_s, source_factory):
         rospy.on_shutdown(thrusters.shutdown)
         pose = PoseState(odom_topic, twist_in_world=rospy.get_param('~twist_in_world', False),
                          on_sample=odom_stream.push)
+        if external:
+            reference_source = ExternalReference(
+                rospy.get_param('~ref_topic', '/planning/reference_odom'),
+                rospy.get_param('~viz_frame_id', 'map'),
+                float(rospy.get_param('~ref_timeout', .5)))
         gate = ControlGate(ready_required=rospy.get_param('~wait_ready', True), odom_timeout=odom_timeout)
         subscribers.append(rospy.Subscriber(rospy.get_param('~state_topic', '/mavros/state'), State, gate.update_state))
         subscribers.append(rospy.Subscriber(rospy.get_param('~ready_topic', cmd_topic + '/ready'), Bool,
@@ -297,14 +311,20 @@ def run_tracking_node(spec, episode_len_s, source_factory):
 
         policy = None
         while not rospy.is_shutdown():
-            prepared = reloader.take_ready()
+            prepared = reloader.take_ready() if policy is None or not external else None
             if prepared is not None:
                 policy = prepared
+                if external:
+                    # Finish loader cleanup before reading the startup state;
+                    # a join must not age a snapshot about to be controlled.
+                    reloader.close()
             snapshot = pose.step()
             now, ros_now = time.monotonic(), rospy.Time.now().to_sec()
             reason = gate.reason(snapshot, now, ros_now, allow_time_reset=True) or stream_readiness(now, ros_now)
             if reason is None and dvl_health is not None:
                 reason = dvl_health.reason(now, ros_now)
+            if reason is None and reference_source is not None:
+                _, reason = reference_source.get(now, ros_now)
             if policy is not None and reason is None:
                 break
             thrusters.set_zero()
@@ -320,10 +340,17 @@ def run_tracking_node(spec, episode_len_s, source_factory):
         first_snapshot = snapshot
         if dvl_health is not None:
             dvl_health.arm()
-        trajectory = FixedFigure8(snapshot['state'], episode_len_s, speed, ratio, spec['dt'])
-        viz.start_episode(trajectory.params, trajectory, trajectory.duration)
-        lap = LapRecorder(contract, spec, trajectory, policy, iteration, thrusters.wrench_gain,
-                          save_data=save_data, state_metadata=state_metadata)
+        if external:
+            # External goals have no lap boundary at which to adopt a model.
+            # Keep the first qualified controller throughout this launch.
+            reference_source.arm()
+            lap = ExternalTracker(policy, spec)
+        else:
+            trajectory = FixedFigure8(snapshot['state'], episode_len_s, speed, ratio, spec['dt'],
+                                      z_offset=z_offset)
+            viz.start_episode(trajectory.params, trajectory, trajectory.duration)
+            lap = LapRecorder(contract, spec, trajectory, policy, iteration, thrusters.wrench_gain,
+                              save_data=save_data, state_metadata=state_metadata)
 
         def runtime_reason(snapshot, now, ros_now):
             reason = gate.reason(snapshot, now, ros_now)
@@ -340,6 +367,10 @@ def run_tracking_node(spec, episode_len_s, source_factory):
                     reason = stream.freshness_reason(now, ros_now, odom_timeout)
                     if reason:
                         return reason + '; ' + stream.summary(now)
+            if reference_source is not None:
+                _, reason = reference_source.get(now, ros_now)
+                if reason:
+                    return reason
             return None
 
         def check():
@@ -360,11 +391,16 @@ def run_tracking_node(spec, episode_len_s, source_factory):
         def publish(action):
             return watchdog.publish(action, thrusters.set_wrench_action)
 
-        rospy.loginfo('tracking horizontal figure8: controller=%s T=%.3fs peak_speed=%.3fm/s ratio=%.3f '
-                      'start=%s version=%s save_data=%s data_dir=%s',
-                      getattr(policy, 'controller_type', 'policy'), trajectory.duration, speed, ratio,
-                      trajectory.origin, policy.version, save_data,
-                      writer.data_dir if writer is not None else '(disabled)')
+        if external:
+            rospy.loginfo('tracking external reference: controller=%s version=%s topic=%s',
+                          getattr(policy, 'controller_type', 'policy'), policy.version,
+                          rospy.get_param('~ref_topic', '/planning/reference_odom'))
+        else:
+            rospy.loginfo('tracking horizontal figure8: controller=%s T=%.3fs peak_speed=%.3fm/s ratio=%.3f '
+                          'origin=%s ref_z_offset=%+.3fm version=%s save_data=%s data_dir=%s',
+                          getattr(policy, 'controller_type', 'policy'), trajectory.duration, speed, ratio,
+                          trajectory.origin, z_offset, policy.version, save_data,
+                          writer.data_dir if writer is not None else '(disabled)')
         rospy.loginfo('verified stream readiness: %s', odom_stream.summary(time.monotonic()))
         while not rospy.is_shutdown():
             tick = time.monotonic()
@@ -381,7 +417,14 @@ def run_tracking_node(spec, episode_len_s, source_factory):
                 state = snapshot['state'].copy()
                 state[6:10] = quat_normalize(state[6:10])
                 stamp = rospy.Time.now().to_sec()
-            terminal = lap.record(state, snapshot['time'], stamp, publish, timing=timing)
+            if external:
+                reference, reason = reference_source.get(tick, stamp)
+                if reason:
+                    raise RuntimeError(reason)
+                lap.record(state, reference, publish, timing=timing)
+                terminal = False
+            else:
+                terminal = lap.record(state, snapshot['time'], stamp, publish, timing=timing)
             if terminal:
                 with timing.measure('lap_boundary'):
                     if writer is not None:
@@ -403,7 +446,10 @@ def run_tracking_node(spec, episode_len_s, source_factory):
             with timing.measure('wait_next_tick'):
                 time.sleep(max(0., tick + spec['dt'] - time.monotonic()))
     except (Exception, KeyboardInterrupt) as exc:
-        rospy.logerr('collection stopped; incomplete lap discarded: %s', exc)
+        if external:
+            rospy.logerr('external tracking stopped: %s', exc)
+        else:
+            rospy.logerr('collection stopped; incomplete lap discarded: %s', exc)
     finally:
         # LIFO cleanup also drains completed laps if another cleanup raises.
         # Each resource is registered only after successful construction.
@@ -412,6 +458,8 @@ def run_tracking_node(spec, episode_len_s, source_factory):
                 cleanup.callback(thrusters.shutdown)
             if pose is not None:
                 cleanup.callback(pose.sub.unregister)
+            if reference_source is not None:
+                cleanup.callback(reference_source.close)
             for sub in subscribers:
                 cleanup.callback(sub.unregister)
             if viz is not None:

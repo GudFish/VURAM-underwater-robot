@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the PD controller with the shared figure8, safety and episode lifecycle."""
+"""Run PD with shared figure8 collection or external goal tracking and safety."""
 import sys
 from pathlib import Path
 

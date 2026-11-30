@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<launch>
+  <!-- Internal shared LAN process. The method launch decides whether to start
+       it and supplies its model download configuration in the same namespace. -->
+  <arg name="lan_sync_node_name"/>
+  <arg name="transport_mode"/>
+  <arg name="learning_root"/>
+  <arg name="lan_server_url"/>
+  <arg name="data_dir"/>
+  <arg name="robot_id"/>
+  <arg name="lan_token_file"/>
+  <arg name="lan_poll_interval"/>
+  <arg name="save_data"/>
+
+  <group ns="$(arg lan_sync_node_name)">
+    <param name="transport_mode" value="$(arg transport_mode)"/>
+    <param name="learning_root" value="$(arg learning_root)"/>
+    <param name="server_url" value="$(arg lan_server_url)"/>
+    <param name="data_dir" value="$(arg data_dir)"/>
+    <param name="robot_id" value="$(arg robot_id)"/>
+    <param name="token_file" value="$(arg lan_token_file)"/>
+    <param name="poll_interval" value="$(arg lan_poll_interval)"/>
+    <param name="upload_data" type="bool" value="$(arg save_data)"/>
+  </group>
+  <node name="$(arg lan_sync_node_name)" pkg="vuram_control" type="lan_sync_node.py"
+        output="screen" respawn="true" respawn_delay="5.0" required="false"/>
+</launch>

@@ -46,7 +46,7 @@ def test_default_has_one_mavros_bridge_and_shared_telemetry_node(expand, launch)
 @pytest.mark.parametrize('launch', ['AUV_ctrl_6dof.launch', 'policy_deploy.launch', 'pd_deploy.launch'])
 @pytest.mark.parametrize('mode', ['dvl_raw', 'dvl_fused'])
 def test_dvl_modes_skip_fc_rates(expand, launch, mode):
-    config, _ = expand(launch, 'odom_source:=dvl', 'dvl_mode:='+mode)
+    config, _ = expand(launch, 'odom_source:=dvl', 'dvl_mode:='+mode, 'start_dvl:=true')
     assert not any(node.name == 'mavros_telemetry' for node in config.nodes)
     assert sum(node.name == 'dvl_velocity_node' for node in config.nodes) == 1
 
@@ -64,7 +64,8 @@ def test_common_launch_owns_rate_service_and_setup_overrides(expand):
 
 
 def test_enabling_parallel_dvl_does_not_publish_into_mavros_odometry(expand):
-    config, params = expand('AUV_ctrl_6dof.launch', 'use_dvl:=true', 'odom_source:=mavros')
+    config, params = expand('AUV_ctrl_6dof.launch', 'use_dvl:=true', 'odom_source:=mavros',
+                            'start_dvl:=true')
     assert params['/dvl_odometry_node/odom_topic'] == '/dvl/odom'
     assert params['/dvl_odometry_node/odom_frame'] == 'odom'
     assert params['/dvl_odometry_node/publish_tf'] is False

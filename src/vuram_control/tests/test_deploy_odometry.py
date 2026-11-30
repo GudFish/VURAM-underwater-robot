@@ -11,8 +11,10 @@ PACKAGE = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture(params=[('policy_deploy.launch', 'policy_inference'),
-                        ('pd_deploy.launch', 'pd_controller')],
-                ids=['policy', 'pd'])
+                        ('pd_deploy.launch', 'pd_controller'),
+                        ('tracking_deploy.launch', 'policy_inference'),
+                        ('tracking_deploy.launch', 'pd_controller')],
+                ids=['legacy_policy', 'legacy_pd', 'unified_policy', 'unified_pd'])
 def deployment(request, monkeypatch):
     paths = [str(PACKAGE.parent)] + rospkg.get_ros_paths()
     monkeypatch.setattr(substitution_args, '_rospack', rospkg.RosPack(ros_paths=paths))
@@ -20,9 +22,11 @@ def deployment(request, monkeypatch):
 
     def expand(*argv):
         config = roslaunch.config.ROSLaunchConfig()
+        selected = (['controller:=' + ('pd' if controller_name == 'pd_controller' else 'policy')]
+                    if launch_file == 'tracking_deploy.launch' else [])
         roslaunch.xmlloader.XmlLoader().load(
             str(PACKAGE / 'launch' / launch_file), config,
-            argv=['learning_root:=/tmp/learning'] + list(argv), verbose=False)
+            argv=['learning_root:=/tmp/learning'] + selected + list(argv), verbose=False)
         params = {name: param.value for name, param in config.params.items()}
         return config, params
 
@@ -47,14 +51,22 @@ def test_default_keeps_mavros_odometry_and_display(deployment):
     assert params[prefix + 'twist_in_world'] is False
     assert params[prefix + 'check_mavros_imu'] is True
     assert params[prefix + 'save_data'] is True
+    assert params[prefix + 'ref_z_offset'] == 0.
     assert not dvl_nodes(config)
     assert node_named(config, 'tf_baselink_map_node')
     assert 'policy_eval_ardusub.rviz' in node_named(config, 'rviz').args
 
 
+@pytest.mark.parametrize('offset', [-.5, .4])
+def test_figure8_depth_offset_reaches_each_controller(deployment, offset):
+    name, expand = deployment
+    _, params = expand('ref_z_offset:=' + str(offset), 'save_data:=false')
+    assert params['/' + name + '/ref_z_offset'] == offset
+
+
 def test_dvl_starts_device_fusion_and_switches_control_and_display(deployment):
     name, expand = deployment
-    config, params = expand('odom_source:=dvl', 'save_data:=false')
+    config, params = expand('odom_source:=dvl', 'start_dvl:=true', 'save_data:=false')
     prefix = '/' + name + '/'
     assert params[prefix + 'odom_source'] == 'dvl'
     assert params[prefix + 'dvl_mode'] == 'dvl_fused'
@@ -82,7 +94,7 @@ def test_dvl_starts_device_fusion_and_switches_control_and_display(deployment):
 def test_dvl_mode_ip_rate_and_topic_are_forwarded(deployment, mode, driver):
     name, expand = deployment
     config, params = expand(
-        'odom_source:=dvl', 'dvl_mode:=' + mode, 'dvl_ip:=192.168.1.96',
+        'odom_source:=dvl', 'start_dvl:=true', 'dvl_mode:=' + mode, 'dvl_ip:=192.168.1.96',
         'dvl_odom_rate:=30.0', 'odom_topic:=/robot/dvl/odom',
         'viz_frame_id:=robot_odom', 'enable_rviz:=false')
     assert node_named(config, 'dvl_odometry_node').type == driver
@@ -138,4 +150,4 @@ def test_removed_dvl_flight_controller_fusion_mode_is_rejected(deployment):
     _, expand = deployment
     with pytest.raises((roslaunch.xmlloader.XmlParseException,
                         substitution_args.SubstitutionException, KeyError)):
-        expand('odom_source:=dvl', 'dvl_mode:=mavros_fused')
+        expand('odom_source:=dvl', 'start_dvl:=true', 'dvl_mode:=mavros_fused')

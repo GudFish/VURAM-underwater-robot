@@ -1,6 +1,6 @@
 # ROS 策略部署与实机采集
 
-`policy_deploy.launch` 默认持续运行固定的水平 figure8，每圈导出一个 H5，
+`tracking_deploy.launch controller:=policy` 持续运行固定的水平 figure8，每圈导出一个 H5，
 并在圈边界切换到训练侧已经加载、校验和预热完毕的新策略。
 默认读取 `~/mujoco_auv_env/data/vnd/models/latest.json`；没有新版本或新版本
 不兼容时，继续运行当前有效策略。首次没有有效策略时回中等待。
@@ -8,35 +8,46 @@
 保留策略更新，但不记录或导出 H5。LAN 模式下也不上传历史 outbox 数据，
 模型下载继续运行。
 
-PD 控制器和公共模块说明见 [`scripts/README.md`](../README.md)。
+同一入口设为 `controller:=pd` 可使用 PD 控制器。`tracking_deploy.launch` 只维护共用
+配置和底层启动，策略专用参数与节点在 `policy_deploy.launch`，PD 专用参数与节点
+在 `pd_deploy.launch`；这两个文件也可直接启动。PD 控制器和公共模块说明见
+[`scripts/README.md`](../README.md)。
 
 ```bash
 source /home/lhy/ardupilot_ws/devel/setup.bash
 # 连续 figure8 采集；默认连接已启动的 ArduSub/SITL，不自动解锁
-roslaunch vuram_control policy_deploy.launch
+roslaunch vuram_control tracking_deploy.launch controller:=policy
 # 仅测试，不保存 H5；LAN 模式也可使用这个开关
-roslaunch vuram_control policy_deploy.launch save_data:=false
+roslaunch vuram_control tracking_deploy.launch controller:=policy save_data:=false
 # 实物飞控可通过 fcu_url 指定串口；轨迹参数可手动设置
-roslaunch vuram_control policy_deploy.launch \
+roslaunch vuram_control tracking_deploy.launch controller:=policy \
   fcu_url:=/dev/ttyUSB0:115200 \
   episode_len_s:=30.0 ref_speed:=0.5 figure8_ratio:=0.6
 # 输出到其他目录；固定快照会关闭自动策略更新
-roslaunch vuram_control policy_deploy.launch \
+roslaunch vuram_control tracking_deploy.launch controller:=policy \
   data_dir:=$HOME/mujoco_auv_env/data/vnd/inbox \
   model_dir:=$HOME/mujoco_auv_env/data/vnd/models/policy_v000012
 # 外部规划参考（RViz 目标点）
-roslaunch vuram_planning policy_goal_deploy.launch
+roslaunch vuram_planning goal_deploy.launch controller:=policy
+# 同一规划器也可使用 PD
+roslaunch vuram_planning goal_deploy.launch controller:=pd
 ```
 
-切换 DVL 定位可直接设置 `odom_source:=dvl`，策略与 PD 的 figure8 启动文件
-使用相同参数：
+目标点入口沿用相同模型路径参数，并在整个运行期间保持初始加载的策略版本。
+该入口默认 `save_data=false`，规划器发布连续参考，控制器到达后保持终点。
+详见
+[`vuram_planning/README.md`](../../../vuram_planning/README.md)。
+
+切换 DVL 定位可直接设置 `odom_source:=dvl`，策略与 PD 共用统一入口
+和相同的定位参数：
 
 ```bash
-roslaunch vuram_control policy_deploy.launch odom_source:=dvl save_data:=false
-roslaunch vuram_control pd_deploy.launch odom_source:=dvl save_data:=false
+roslaunch vuram_control tracking_deploy.launch controller:=policy odom_source:=dvl start_dvl:=true save_data:=false
+roslaunch vuram_control tracking_deploy.launch controller:=pd odom_source:=dvl start_dvl:=true save_data:=false
 ```
 
-默认启动地址为 `192.168.1.95` 的 DVL，采用 `dvl_fused`，用内置 DR 位姿
+`start_dvl` 默认 `false`，复用外部 DVL。设置为 `true` 后启动地址为
+`192.168.1.95` 的 DVL，采用 `dvl_fused`，用内置 DR 位姿
 校正并按速度外推位置，默认发布 20 Hz。角速度由连续 DR 姿态估计并低通，
 是约 5 Hz 更新的 FLU 机体系估计，不能作为实测陀螺。控制读取 `/dvl/odom`，
 可视化帧切换为 `odom`。可通过 `dvl_ip`、`dvl_mode` 修改，
@@ -67,7 +78,7 @@ python3 run_train.py --phase online
 `192.168.1.2` 的相同路径后，在机载端启动：
 
 ```bash
-roslaunch vuram_control policy_deploy.launch transport_mode:=lan \
+roslaunch vuram_control tracking_deploy.launch controller:=policy transport_mode:=lan \
   lan_server_url:=http://192.168.1.1:8765 robot_id:=auv01
 ```
 
@@ -92,13 +103,18 @@ NumPy 推力分配、电机滞后、奖励函数与 H5 协议，不启动 MuJoCo
 ROS 的 Python 环境需要安装本包 `requirements.txt`，包括 `torch` 和 `h5py`。
 `model_root` 默认其 `data/vnd/models`，`data_dir` 默认其 `data/vnd/inbox`；
 设置了 `AUV_DATA_DIR` 的训练进程需显式将这两个参数指向对应目录。
-独立运行节点的旧内部轨迹模式和外部规划模式仍可使用包内快照；模型权重
-目录受 `.gitignore` 忽略，迁移时应复制同一版本的 `deploy.pt` 和 `spec.json`。
+独立运行节点的旧内部轨迹模式仍默认使用包内快照；外部规划模式可显式用
+`model_dir` 指定包内快照，或从 `model_root/latest.json` 加载。模型权重目录受
+`.gitignore` 忽略，迁移时应复制同一版本的 `deploy.pt` 和 `spec.json`。
 
-当前 launch 默认周期 20 秒、峰值速度 1.0 m/s、横纵幅值比例 `Ay/Ax=0.4`。
+统一入口默认选择策略控制；两种控制器共用周期 60 秒、峰值速度 0.6 m/s、横纵幅值比例
+`Ay/Ax=0.4`。修改公共轨迹参数会同时影响两种控制器的默认参考。
 周期会对齐控制周期的整数倍；轨迹自身轴向全长为
 `V*T/(pi*sqrt(1+4*ratio^2))`，全宽为全长乘 `ratio`。
-开始采集时以当前位置为交叉点、当前航向为初始切线、当前深度为恒定深度。
+开始采集时以当前位置的 XY 为交叉点、当前航向为初始切线，轨迹平面 z 为
+当前实测 z 加 `ref_z_offset`（默认 0 米）。ROS z 向上，负偏移加深、正偏移变浅；
+策略和 PD 两种控制器均支持，例如 `ref_z_offset:=-0.5` 表示比初始位置深 0.5 米。
+偏移只应用一次，所有圈保持同一深度，可视化和 H5 参考同步使用该偏移。
 参考横滚和俯仰为零，参考航向随切线变化。每次启动重新定位，圈内和圈间
 均复用同一条曲线；圈末不减速，参考位置、速度和姿态连续。
 
@@ -109,7 +125,7 @@ ROS 的 Python 环境需要安装本包 `requirements.txt`，包括 `torch` 和 
 该阶段的总等待上限由 `param_wait_timeout` 设置，默认 180 秒；期间不会生成
 轨迹或计圈，Ctrl+C 可退出。超过总上限仍未确认才停止启动。
 
-两个采集部署入口包含共用的 `AUV_ctrl_6dof.launch`，由该基础 launch 的独立
+统一采集入口包含共用的 `AUV_ctrl_6dof.launch`，由该基础 launch 的独立
 `mavros_telemetry` 节点在桥接就绪、参数同步后通过 `/mavros/set_message_interval` 请求
 `RAW_IMU`（27）、`ATTITUDE_QUATERNION`（31）和 `LOCAL_POSITION_NED`（32）到
 `mavros_telemetry_rate`（统一在基础 launch 配置，默认 20 Hz）。
@@ -121,7 +137,7 @@ RAW_IMU 提供真实加速度，MAVROS 将其填入 `/mavros/imu/data`；缺少�
 一次偶然收到的新鲜消息不会启动采集；低频、停滞或时钟不一致时会继续等待，
 日志显示实测速率、最大间隔和消息年龄。服务 ACK 成功也不会跳过实测检查。
 `mavros_telemetry_rate`、`message_interval_service`、`configure_mavros_rates`
-移至 `AUV_ctrl_6dof.launch`，两个部署入口使用该公共配置，不需要额外启动基础入口。
+移至 `AUV_ctrl_6dof.launch`，两种控制器使用该公共配置，不需要额外启动基础入口。
 `imu_topic`、`check_mavros_imu`、`odom_ready_window` 和 `odom_timeout` 仍在部署
 launch 设置；`odom_timeout` 默认仍为 0.2 秒。
 `odom_source:=dvl` 默认采用 `dvl_fused`，不请求或检查 MAVROS IMU 频率；
@@ -154,15 +170,15 @@ sim_vehicle.py -v ArduSub -l 31.284730,121.211700,0,0 --console \
 
 每次重新启动 MAVProxy 都需要这个参数；仅修改 `SRx_POSITION` 仍可能被它的
 周期性请求覆盖。已有 SITL 不必重启：在负责转发的 MAVProxy 命令终端执行
-`set streamrate -1`，再重新启动 `policy_deploy.launch`，由 launch 重新请求消息频率。
+`set streamrate -1`，再重新启动 `tracking_deploy.launch controller:=policy`，由 launch 重新请求消息频率。
 `--console` 模块还会探测 `FLIGHT_INFORMATION`（264），旧版 ArduSub 可能打印
 `No ap_message for mavlink id (264)` 和 `Unexpected command 511, result 2`。
 这是不支持该消息的响应，不能据此判断定位消息（32）的速率请求失败。
 
 采集模式 `inference_threads` 默认 1，分别在主控制线程与后台模型加载线程设置，
 避免只配置后台线程、实际控制线程仍使用 OpenMP 原有线程数。新模型就绪前会
-多轮预热 0..20 行有效历史，覆盖空、部分和完整历史输入。旧内部/外部参考模式
-仍默认使用 2 个推理线程。
+多轮预热 0..20 行有效历史，覆盖空、部分和完整历史输入。旧内部参考模式
+仍默认使用 2 个推理线程；目标点外部参考模式使用共用部署设置，默认 1 个线程。
 
 `control command interval exceeded 0.100s` 表示控制发布间隔超限，与里程计
 超时是两个独立检查。日志会附实际间隔、当前 `phase` 及各阶段最近一次的
@@ -171,12 +187,13 @@ sim_vehicle.py -v ArduSub -l 31.284730,121.211700,0,0 --console \
 阶段完成后的 wall 时间包含调度等待，CPU 时间仅统计该控制线程的 CPU 用时；
 辅助推理线程的 CPU 时间不包含在内。
 SITL 与显示程序并行时，可先运行
-`roslaunch vuram_control policy_deploy.launch enable_rviz:=false enable_viz:=false`
-检查降低显示负载后的时序。默认 0.1 秒保护继续保留，超时仍回中并丢弃未完成圈。
+`roslaunch vuram_control tracking_deploy.launch controller:=policy enable_rviz:=false enable_viz:=false`
+检查降低显示负载后的时序。`command_interval_limit` 当前默认 0.25 秒，
+可显式设为 `0.1` 使用更严阈值；超时仍回中并丢弃未完成圈。
 
 `setup_fc:=true` 会配置 VECTORED（`FRAME_CONFIG=1`）和既有参数设置。
 采集过程中，失去上述条件、里程计超过 0.2 秒未更新、时间倒退、控制指令
-间隔超过 0.1 秒或写盘失败都会回中停采。FC 状态心跳超过 3 秒未更新也会停止。
+间隔超过 `command_interval_limit` 或写盘失败都会回中停采。FC 状态心跳超过 3 秒未更新也会停止。
 急停仍使用桥接节点的 `~enable` 服务；其使能状态额外锁存发布到
 `enabled_topic`（默认 `/dof_cmd/enabled`）。修改 `dof_cmd_topic` 时，launch
 会同时更新推理端、桥接端及关联状态话题。
@@ -187,8 +204,8 @@ H5 默认写入 `~/mujoco_auv_env/data/vnd/inbox/ep_<编号>_ros_<唯一后缀>.
 继续编号。队列满时停止采集，不阻塞控制线程等待写盘。
 
 每圈在 `/episode` 记录 schema v4 的 `time`、`state`、`action_norm`、
-`thruster_cmd`、`motor_force_pre`、`ref`、`reward`、`done`。当前默认 400 次控制
-转移对应 401 行状态（30 秒时为 600 次、601 行），末行 `done=1`，只记录终点、不再次下发动作；下一圈
+`thruster_cmd`、`motor_force_pre`、`ref`、`reward`、`done`。当前默认 1200 次控制
+转移对应 1201 行状态（30 秒时为 600 次、601 行），末行 `done=1`，只记录终点、不再次下发动作；下一圈
 立即从同一实测状态开始。每圈重置策略历史及 `a_prev`，名义电机状态跨圈保留。
 文件元数据包含该圈策略版本、固定轨迹参数和 `collection_source=ros_real_robot`。
 

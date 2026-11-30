@@ -4,14 +4,14 @@
 Loads the MuJoCo-trained TorchScript policy from --model_dir (VND v4:
 deploy.pt, obs[21] + history[20,18] + valid -> a[5] normalized wrench),
 runs the 20 Hz closed loop with internal/external references, or continuous
-horizontal figure8 collection (~ref_source=collect, policy_deploy.launch):
+horizontal figure8 collection (~ref_source=collect, tracking_deploy.launch controller:=policy):
 odom -> obs[21] -> a[5] wrench -> thruster PWM -> /dof_cmd
 (the set_6dof_cmd node forwards each channel via RC override, VECTORED
 frame). Reference (green) and actual (orange) trajectories are published
 for RViz.
 
 用法：
-  roslaunch vuram_control policy_deploy.launch
+  roslaunch vuram_control tracking_deploy.launch controller:=policy
   rosrun vuram_control policy_inference_node.py \
       --model_dir $(rospack find vuram_control)/scripts/vuram_policy/models/policy_v000012 \
       --spec $(rospack find vuram_control)/config/obs_act.yaml
@@ -36,8 +36,8 @@ def main():
     pkg_path = rospkg.RosPack().get_path('vuram_control')
     parser.add_argument('--model_dir',
                         default='',
-                        help='snapshot directory; empty uses latest.json in collect '
-                             'mode or the bundled policy_v000012 in legacy modes')
+                        help='snapshot directory; empty uses latest.json in collect/external '
+                             'modes or the bundled policy_v000012 in internal mode')
     parser.add_argument('--spec',
                         default=os.path.join(pkg_path, 'config',
                                              'obs_act.yaml'),

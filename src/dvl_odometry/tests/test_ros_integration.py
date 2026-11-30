@@ -6,6 +6,7 @@ Run after catkin_make and sourcing devel/setup.bash:
 import collections
 import json
 import os
+import random
 import signal
 import socket
 import subprocess
@@ -25,9 +26,16 @@ def wait_for(predicate, timeout=10.):
 
 
 def free_port():
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        return sock.getsockname()[1]
+    # ROS creates ephemeral XMLRPC sockets during launch. Pick outside Linux's
+    # ephemeral range so one cannot claim the simulator port before it binds.
+    for port in random.sample(range(12000, 30000), 100):
+        with socket.socket() as sock:
+            try:
+                sock.bind(('127.0.0.1', port))
+                return port
+            except OSError:
+                continue
+    raise RuntimeError('no free isolated test port')
 
 
 @pytest.fixture(scope='module')
@@ -462,3 +470,263 @@ def test_missing_saved_surface_reference_fails_without_auto_calibration(
     assert not rig.messages
     assert not path.exists()
     assert 'calibrate_pressure.py' in rig.logs[-1][0].read_text()
+
+
+class VelocityRig(Rig):
+    """Real TCP driver and bridge, with only the MAVROS connection flag simulated."""
+    def __init__(self, ros, reuse_driver=False, rate=10.):
+        from diagnostic_msgs.msg import DiagnosticArray
+        from mavros_msgs.msg import Mavlink, State
+        from std_msgs.msg import Bool
+        self.rospy, self.env, self.directory = ros
+        self.messages, self.diagnostics, self.reset_flags = [], [], []
+        self.processes, self.logs = [], []
+        self.subscribers = [
+            self.rospy.Subscriber('/mavlink/to', Mavlink, self.messages.append, queue_size=100),
+            self.rospy.Subscriber('/diagnostics', DiagnosticArray, self.diagnostics.append, queue_size=100),
+            self.rospy.Subscriber('/dvl/resetting', Bool, self.reset_flags.append, queue_size=10)]
+        self.state_pub = self.rospy.Publisher('/mavros/state', State, queue_size=1, latch=True)
+        self.fcu_connected = True
+        self.state_timer = self.rospy.Timer(self.rospy.Duration(.05), lambda _: self.state_pub.publish(
+            State(connected=self.fcu_connected)))
+        self.port = free_port()
+        self.start('velocity_sim', ['roslaunch', 'dvl_odometry', 'dvl_simulator.launch',
+                                   'port:=%d' % self.port, 'velocity_rate:=%s' % rate])
+        if reuse_driver:
+            self.start('existing_velocity_driver', ['rosrun', 'dvl_odometry', 'dvl_velocity_node.py',
+                       '_ip:=127.0.0.1', '_port:=%d' % self.port, '_reset_on_start:=false'])
+        self.start('velocity_bridge', ['roslaunch', 'dvl_odometry', 'dvl_to_mavros.launch',
+                   'ip:=127.0.0.1', 'port:=%d' % self.port,
+                   'start_driver:='+str(not reuse_driver).lower()])
+        wait_for(lambda: len(self.messages) >= 5, timeout=15.)
+
+    def close(self):
+        if hasattr(self, 'state_timer'):
+            self.state_timer.shutdown()
+            self.state_pub.unregister()
+        super().close()
+
+
+@pytest.fixture
+def velocity_rig_factory(ros):
+    rigs = []
+    def factory(**kwargs):
+        rig = VelocityRig.__new__(VelocityRig)
+        rigs.append(rig)
+        rig.__init__(ros, **kwargs)
+        return rig
+    yield factory
+    for rig in reversed(rigs):
+        rig.close()
+
+
+def velocity_packet(message):
+    from mavros.mavlink import convert_to_bytes
+    from pymavlink.dialects.v20 import ardupilotmega
+    return ardupilotmega.MAVLink(None).parse_char(bytes(convert_to_bytes(message)))
+
+
+@pytest.mark.parametrize('reuse_driver', [False, True])
+def test_velocity_bridge_driver_ownership_and_no_pose_yaw(velocity_rig_factory, reuse_driver):
+    rig = velocity_rig_factory(reuse_driver=reuse_driver)
+    assert rig.reset_flags and not any(flag.data for flag in rig.reset_flags)
+    assert not any(message.msgid != 11011 for message in rig.messages)
+    for envelope in rig.messages[-4:]:
+        message = velocity_packet(envelope)
+        assert message.angle_delta == [0., 0., 0.]
+        np.testing.assert_allclose(np.array(message.position_delta)/(message.time_delta_usec*1e-6),
+                                   [.3, 0., 0.], atol=1e-5)
+        assert envelope.magic == 253 and envelope.sysid == 1 and envelope.compid == 197
+    rig.fault('sim_invalid', 1.8)
+    time.sleep(.25)
+    count = len(rig.messages)
+    time.sleep(.5)
+    assert len(rig.messages) == count  # No zero velocity / stale repetition during lost lock.
+    wait_for(lambda: len(rig.messages) >= count+3)
+    assert max(velocity_packet(m).time_delta_usec for m in rig.messages[count:]) < 1000000
+    rig.fcu_connected = False
+    time.sleep(.25)
+    count = len(rig.messages)
+    time.sleep(.4)
+    assert len(rig.messages) == count
+    rig.fcu_connected = True
+    wait_for(lambda: len(rig.messages) >= count+3)
+    if not reuse_driver:
+        from std_srvs.srv import Trigger
+        assert rig.rospy.ServiceProxy('/dvl_driver/reset_dead_reckoning', Trigger)().success
+        wait_for(lambda: any(flag.data for flag in rig.reset_flags))
+        wait_for(lambda: not rig.reset_flags[-1].data)
+        count = len(rig.messages)
+        wait_for(lambda: len(rig.messages) >= count+3)
+        assert all(velocity_packet(m).time_delta_usec < 1000000 for m in rig.messages[count:])
+        rig.fault('sim_dropout')
+        time.sleep(.2)
+        count = len(rig.messages)
+        time.sleep(.4)
+        assert len(rig.messages) == count
+        wait_for(lambda: len(rig.messages) >= count+3)
+
+
+def test_velocity_bridge_rejects_bad_timestamps_frames_and_queued_reset_samples(ros):
+    from geometry_msgs.msg import TwistWithCovarianceStamped
+    from mavros_msgs.msg import Mavlink, State
+    from std_msgs.msg import Bool
+    rig = Rig.__new__(Rig)
+    rig.rospy, rig.env, rig.directory = ros
+    rig.messages, rig.processes, rig.logs, rig.subscribers = [], [], [], []
+    publishers = []
+    try:
+        rig.subscribers.append(rig.rospy.Subscriber('/mavlink/to', Mavlink, rig.messages.append,
+                                                   queue_size=100))
+        velocity = rig.rospy.Publisher('/dvl/velocity', TwistWithCovarianceStamped, queue_size=1)
+        state = rig.rospy.Publisher('/mavros/state', State, queue_size=1, latch=True)
+        flags = {name: rig.rospy.Publisher('/dvl/'+name, Bool, queue_size=1, latch=True)
+                 for name in ('connected', 'velocity_valid', 'resetting')}
+        publishers = [velocity, state, *flags.values()]
+        state.publish(State(connected=True))
+        for name, publisher in flags.items():
+            publisher.publish(name != 'resetting')
+        rig.start('manual_velocity_bridge', ['roslaunch', 'dvl_odometry', 'dvl_to_mavros.launch',
+                                            'start_driver:=false'])
+        wait_for(lambda: all(publisher.get_num_connections() for publisher in publishers))
+        time.sleep(.2)
+
+        def sample(stamp=None, frame='base_link'):
+            message = TwistWithCovarianceStamped()
+            message.header.stamp = rig.rospy.Time.now() if stamp is None else stamp
+            message.header.frame_id = frame
+            message.twist.twist.linear.x = .4
+            message.twist.covariance = (np.eye(6)*.01).ravel().tolist()
+            velocity.publish(message)
+            time.sleep(.08)
+            return message.header.stamp
+
+        stamp = sample()
+        assert not rig.messages  # The first sample never becomes a velocity observation.
+        sample()
+        wait_for(lambda: len(rig.messages) == 1)
+        sample(stamp)  # Older than the last accepted observation.
+        sample(rig.messages[-1].header.stamp)  # Duplicate.
+        assert len(rig.messages) == 1
+        for args in [dict(frame='odom'),
+                     dict(stamp=rig.rospy.Time.now()-rig.rospy.Duration(2.)),
+                     dict(stamp=rig.rospy.Time.now()+rig.rospy.Duration(2.))]:
+            count = len(rig.messages)
+            sample(**args)
+            sample()
+            assert len(rig.messages) == count  # Each rejection breaks the baseline.
+            sample()
+            wait_for(lambda: len(rig.messages) == count+1)
+
+        before_reset = rig.rospy.Time.now()
+        flags['resetting'].publish(True)
+        time.sleep(.15)
+        count = len(rig.messages)
+        sample()
+        assert len(rig.messages) == count
+        flags['resetting'].publish(False)
+        time.sleep(.15)
+        sample(before_reset)  # A queued pre-reset packet must not become the new baseline.
+        sample()
+        assert len(rig.messages) == count
+        sample()
+        wait_for(lambda: len(rig.messages) == count+1)
+        assert velocity_packet(rig.messages[-1]).time_delta_usec < 200000
+    finally:
+        for publisher in publishers:
+            publisher.unregister()
+        rig.close()
+
+
+def test_velocity_bridge_two_hz_is_not_resampled_and_silence_stays_silent(velocity_rig_factory):
+    rig = velocity_rig_factory(rate=2.)
+    time.sleep(1.6)
+    assert 1.7 < measured_rate(rig.messages) < 2.3
+    stamps = [message.header.stamp.to_nsec() for message in rig.messages]
+    assert len(stamps) == len(set(stamps))
+    assert all(400000 < velocity_packet(m).time_delta_usec < 700000 for m in rig.messages)
+    wait_for(lambda: any('below' in s.message for s in rig.statuses('dvl/fcu_velocity')))
+    rig.fault('sim_pause_velocity', 2.5)
+    time.sleep(.3)
+    count = len(rig.messages)
+    time.sleep(1.3)
+    assert len(rig.messages) == count
+    wait_for(lambda: len(rig.messages) >= count+2)
+    assert all(velocity_packet(m).time_delta_usec < 1000000 for m in rig.messages[count:])
+
+
+@pytest.fixture
+def sitl_velocity_factory(ros, tmp_path):
+    from pathlib import Path
+    from sitl_velocity_support import SitlVelocityRig
+    binary = Path(os.environ.get('ARDUSUB_SITL_BINARY', '~/ardupilot/build/sitl/bin/ardusub')).expanduser()
+    if not binary.is_file():
+        pytest.skip('set ARDUSUB_SITL_BINARY to the local ArduSub 4.2.0-dev SITL binary')
+    rigs = []
+    def create(**kwargs):
+        rig = SitlVelocityRig.__new__(SitlVelocityRig)
+        rigs.append(rig)
+        rig.__init__(ros, binary, tmp_path/('sitl-%d' % len(rigs)), **kwargs)
+        return rig
+    yield create
+    for rig in reversed(rigs):
+        rig.close()
+
+
+def test_sitl_velocity_only_without_gps_turn_dive_and_lost_lock(sitl_velocity_factory):
+    from pymavlink.dialects.v20 import ardupilotmega as mav
+    rig = sitl_velocity_factory()
+    assert any('relative aiding' in text.lower() for text in rig.texts)
+    rig.arm()
+    start_truth, start_estimate, _ = rig.snapshot()
+    rig.manual = (250, 0, 500, 0)
+    time.sleep(5.)
+    truth, estimate, state = rig.snapshot()
+    assert np.linalg.norm(truth-start_truth) > .25
+    assert np.linalg.norm((estimate-start_estimate)-(truth-start_truth)) < .6
+    rig.manual = (200, 0, 400, 200)
+    yaw_start = state.yaw
+    time.sleep(5.)
+    truth, estimate, state = rig.snapshot()
+    assert abs(state.yaw-yaw_start) > .15
+    assert np.linalg.norm((estimate-start_estimate)-(truth-start_truth)) < 1.
+    assert rig.odom[-1].pose.pose.position.z < -.1
+    rig.manual = (0, 0, 500, 0)
+    rig.enable_dvl(False)
+    time.sleep(1.2)
+    assert any(status.name == 'dvl/fcu_velocity' and status.level == 1
+               for array in rig.diagnostics[-15:] for status in array.status)
+    rig.enable_dvl(True)
+    time.sleep(1.2)
+    assert rig.latest['EKF_STATUS_REPORT'].flags & mav.EKF_POS_HORIZ_REL
+    low_rate_start = time.monotonic()
+    rig.dvl_rate = 2.
+    time.sleep(6.)
+    statuses = [status for array in rig.diagnostics[-10:] for status in array.status
+                if status.name == 'dvl/fcu_velocity']
+    values = dict((value.key, value.value) for value in statuses[-1].values)
+    assert 1.7 < float(values['output_hz']) < 2.3
+    assert statuses[-1].level == 1 and 'below' in statuses[-1].message
+    health = [bool(message.onboard_control_sensors_health & mav.MAV_SYS_STATUS_SENSOR_VISION_POSITION)
+              for when, message in rig.sensor_health if when > low_rate_start+1.]
+    # At 2 Hz the firmware's 300 ms visual-odometry health timeout actually expires.
+    assert set(health) == {False, True}
+
+
+def test_sitl_gps_position_with_dvl_velocity_gps_loss_and_recovery(sitl_velocity_factory):
+    rig = sitl_velocity_factory(gps=True)
+    from pymavlink.dialects.v20 import ardupilotmega as mav
+    wait_for(lambda: ('EKF_STATUS_REPORT' in rig.latest and
+                     rig.latest['EKF_STATUS_REPORT'].flags & mav.EKF_POS_HORIZ_ABS), timeout=40.)
+    rig.arm()
+    rig.manual = (200, 0, 500, 0)
+    time.sleep(3.)
+    rig.set_param('SIM_GPS_DISABLE', 1.)
+    rig.set_param('EK3_SRC1_POSXY', 0.)
+    wait_for(lambda: not (rig.latest['EKF_STATUS_REPORT'].flags & mav.EKF_POS_HORIZ_ABS), timeout=20.)
+    assert rig.latest['EKF_STATUS_REPORT'].flags & mav.EKF_POS_HORIZ_REL
+    rig.set_param('SIM_GPS_DISABLE', 0.)
+    wait_for(lambda: rig.latest.get('GPS_RAW_INT') and rig.latest['GPS_RAW_INT'].fix_type >= 3,
+             timeout=25.)
+    rig.set_param('EK3_SRC1_POSXY', 3.)
+    wait_for(lambda: rig.latest['EKF_STATUS_REPORT'].flags & mav.EKF_POS_HORIZ_ABS, timeout=25.)

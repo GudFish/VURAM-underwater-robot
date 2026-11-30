@@ -23,7 +23,7 @@
        odom_source: 定位/TF 来源 — mavros（默认）| dvl（DVL 定位接管 TF 树）。
        dvl_ip: DVL A50 静态 IP。 -->
   <arg name="use_dvl" default="false"/>
-  <arg name="start_dvl" default="true"/>
+  <arg name="start_dvl" default="false"/>
   <arg name="odom_source" default="mavros"/>
   <arg name="dvl_ip" default="192.168.1.95"/>
   <arg name="dvl_mode" default="dvl_fused"/>

@@ -1,0 +1,44 @@
+<?xml version="1.0"?>
+<launch>
+  <!-- RViz 2D Nav Goal -> smooth world-frame reference -> policy or PD.
+       All vehicle/controller setup comes from the shared tracking stack. -->
+  <arg name="controller" default="policy"/>
+  <arg name="odom_source" default="mavros"/>
+  <arg name="odom_topic" default="$(eval {'mavros': '/mavros/local_position/odom', 'dvl': '/dvl/odom'}[arg('odom_source')])"/>
+  <arg name="twist_in_world" default="false"/>
+  <arg name="viz_frame_id" default="$(eval {'mavros': 'map', 'dvl': 'odom'}[arg('odom_source')])"/>
+
+  <!-- A goal is a continuous tracking task, not a completed figure8 episode. -->
+  <arg name="save_data" default="false"/>
+  <arg name="goal_topic" default="/move_base_simple/goal"/>
+  <arg name="ref_topic" default="/planning/reference_odom"/>
+  <arg name="viz_topic" default="/planning/path_array"/>
+  <arg name="desired_speed" default="0.3"/>
+  <arg name="publish_rate" default="20.0"/>
+  <arg name="min_duration" default="0.5"/>
+  <arg name="max_duration" default="180.0"/>
+  <arg name="hold_dist" default="0.05"/>
+  <arg name="enable_viz" default="true"/>
+
+  <!-- Forward shared options and selected method options without duplicating
+       model defaults or PD gains. This starts exactly one MAVROS/bridge/RViz. -->
+  <include file="$(find vuram_control)/launch/tracking_deploy.launch" pass_all_args="true">
+    <arg name="ref_source" value="external"/>
+  </include>
+
+  <node name="goal_planner" pkg="vuram_planning" type="goal_planner_node.py"
+        output="screen" required="true">
+    <param name="goal_topic" value="$(arg goal_topic)"/>
+    <param name="odom_topic" value="$(arg odom_topic)"/>
+    <param name="ref_topic" value="$(arg ref_topic)"/>
+    <param name="desired_speed" value="$(arg desired_speed)"/>
+    <param name="publish_rate" value="$(arg publish_rate)"/>
+    <param name="min_duration" value="$(arg min_duration)"/>
+    <param name="max_duration" value="$(arg max_duration)"/>
+    <param name="hold_dist" value="$(arg hold_dist)"/>
+    <param name="twist_in_world" value="$(arg twist_in_world)"/>
+    <param name="viz_topic" value="$(arg viz_topic)"/>
+    <param name="viz_frame_id" value="$(arg viz_frame_id)"/>
+    <param name="enable_viz" value="$(arg enable_viz)"/>
+  </node>
+</launch>

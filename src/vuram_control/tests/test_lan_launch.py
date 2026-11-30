@@ -14,16 +14,18 @@ from roslaunch import substitution_args
 PACKAGE = Path(__file__).resolve().parents[1]
 
 
-@pytest.fixture
-def expand_launch(monkeypatch):
+@pytest.fixture(params=['legacy', 'unified'])
+def expand_launch(monkeypatch, request):
     paths = [str(PACKAGE.parent)] + rospkg.get_ros_paths()
     monkeypatch.setattr(substitution_args, '_rospack', rospkg.RosPack(ros_paths=paths))
 
     def expand(*argv):
         config = roslaunch.config.ROSLaunchConfig()
+        launch_file = 'tracking_deploy.launch' if request.param == 'unified' else 'policy_deploy.launch'
+        selected = ['controller:=policy'] if request.param == 'unified' else []
         roslaunch.xmlloader.XmlLoader().load(
-            str(PACKAGE / 'launch/policy_deploy.launch'), config,
-            argv=['enable_rviz:=false', 'learning_root:=/tmp/learning'] + list(argv),
+            str(PACKAGE / 'launch' / launch_file), config,
+            argv=['enable_rviz:=false', 'learning_root:=/tmp/learning'] + selected + list(argv),
             verbose=False)
         return config, {name: param.value for name, param in config.params.items()}
     return expand
@@ -36,9 +38,9 @@ def test_default_local_mode_keeps_existing_paths_and_has_no_network_node(expand_
     assert params['/policy_inference/model_root'] == '/tmp/learning/data/vnd/models'
     assert params['/policy_inference/save_data'] is True
     assert not any(node.name == 'policy_lan_sync' for node in config.nodes)
-    assert params['/policy_inference/ref_speed'] == 1.
+    assert params['/policy_inference/ref_speed'] == .6
     assert params['/policy_inference/figure8_ratio'] == .4
-    assert '--episode_len_s 20.0' in next(
+    assert '--episode_len_s 60.0' in next(
         node.args for node in config.nodes if node.name == 'policy_inference')
 
 
@@ -85,10 +87,13 @@ def test_lan_path_overrides_and_fixed_snapshot(expand_launch, snapshot, download
     _, params = expand_launch(
         'transport_mode:=lan', 'data_dir:=/tmp/custom_outbox', 'model_root:=/tmp/custom_models',
         'model_dir:=' + snapshot, 'lan_server_url:=http://192.168.1.9:9010',
-        'robot_id:=auv09', 'lan_token_file:=/tmp/custom_token', 'lan_poll_interval:=2.5')
+        'robot_id:=auv09', 'lan_token_file:=/tmp/custom_token', 'lan_poll_interval:=2.5',
+        'device:=cpu', 'inference_threads:=3')
     for name, value in [('data_dir', '/tmp/custom_outbox'), ('model_root', '/tmp/custom_models')]:
         assert params['/policy_inference/' + name] == params['/policy_lan_sync/' + name] == value
     assert params['/policy_inference/model_dir'] == snapshot
+    assert params['/policy_inference/device'] == 'cpu'
+    assert params['/policy_inference/inference_threads'] == 3
     assert params['/policy_lan_sync/download_models'] is download
     assert params['/policy_lan_sync/server_url'] == 'http://192.168.1.9:9010'
     assert params['/policy_lan_sync/robot_id'] == 'auv09'

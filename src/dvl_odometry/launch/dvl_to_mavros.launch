@@ -1,0 +1,59 @@
+<?xml version="1.0"?>
+<launch>
+  <!-- Reuse an existing MAVROS connection; this launch never configures/arms the FC. -->
+  <arg name="start_driver" default="true"/>
+  <arg name="ip" default="192.168.1.95"/>
+  <arg name="port" default="16171"/>
+  <arg name="reset_on_start" default="false"/>
+  <arg name="velocity_rate" default="0.0"/>
+  <arg name="robot_frame" default="base_link"/>
+  <arg name="velocity_topic" default="/dvl/velocity"/>
+  <arg name="mavlink_topic" default="/mavlink/to"/>
+  <arg name="state_topic" default="/mavros/state"/>
+  <arg name="connected_topic" default="/dvl/connected"/>
+  <arg name="velocity_valid_topic" default="/dvl/velocity_valid"/>
+  <arg name="resetting_topic" default="/dvl/resetting"/>
+  <arg name="source_system" default="1"/>
+  <arg name="source_component" default="197"/>
+  <arg name="vel_timeout" default="0.5"/>
+  <arg name="max_interval" default="1.0"/>
+  <arg name="min_input_rate" default="5.0"/>
+  <arg name="velocity_std_min" default="0.1"/>
+  <arg name="velocity_std_max" default="0.9"/>
+  <arg name="reconnect_min_delay" default="1.0"/>
+  <arg name="reconnect_max_delay" default="30.0"/>
+
+  <node if="$(arg start_driver)" name="dvl_velocity_node" pkg="dvl_odometry"
+        type="dvl_velocity_node.py" output="screen" required="true">
+    <param name="ip" value="$(arg ip)"/>
+    <param name="port" value="$(arg port)"/>
+    <param name="reset_on_start" value="$(arg reset_on_start)"/>
+    <param name="velocity_rate" value="$(arg velocity_rate)"/>
+    <param name="robot_frame" value="$(arg robot_frame)"/>
+    <param name="vel_timeout" value="$(arg max_interval)"/>
+    <param name="reconnect_min_delay" value="$(arg reconnect_min_delay)"/>
+    <param name="reconnect_max_delay" value="$(arg reconnect_max_delay)"/>
+    <remap from="/dvl/velocity" to="$(arg velocity_topic)"/>
+    <remap from="/dvl/connected" to="$(arg connected_topic)"/>
+    <remap from="/dvl/velocity_valid" to="$(arg velocity_valid_topic)"/>
+    <remap from="/dvl/resetting" to="$(arg resetting_topic)"/>
+  </node>
+
+  <node name="dvl_to_mavros_node" pkg="dvl_odometry" type="dvl_to_mavros_node.py"
+        output="screen" required="true">
+    <param name="robot_frame" value="$(arg robot_frame)"/>
+    <param name="velocity_topic" value="$(arg velocity_topic)"/>
+    <param name="mavlink_topic" value="$(arg mavlink_topic)"/>
+    <param name="state_topic" value="$(arg state_topic)"/>
+    <param name="connected_topic" value="$(arg connected_topic)"/>
+    <param name="velocity_valid_topic" value="$(arg velocity_valid_topic)"/>
+    <param name="resetting_topic" value="$(arg resetting_topic)"/>
+    <param name="source_system" value="$(arg source_system)"/>
+    <param name="source_component" value="$(arg source_component)"/>
+    <param name="vel_timeout" value="$(arg vel_timeout)"/>
+    <param name="max_interval" value="$(arg max_interval)"/>
+    <param name="min_input_rate" value="$(arg min_input_rate)"/>
+    <param name="velocity_std_min" value="$(arg velocity_std_min)"/>
+    <param name="velocity_std_max" value="$(arg velocity_std_max)"/>
+  </node>
+</launch>

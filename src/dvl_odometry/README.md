@@ -44,13 +44,175 @@ DVL 水平外推的高频帧会短时保持最近有效速度，不能观测量�
 使用 `dvl_fused`；也可选择直接输出设备 DR 的 `dvl_raw`。
 
 四个现有入口 `AUV_ctrl_custom.launch`、`AUV_ctrl_6dof.launch`、`AUV_ctrl_thruster.launch`、
-`policy_goal_deploy.launch` 均支持 `dvl_mode`、`dvl_odom_rate`，例如：
+`goal_deploy.launch` 均支持 `dvl_mode`、`dvl_odom_rate`，例如：
 
 ```bash
 roslaunch vuram_control AUV_ctrl_custom.launch odom_source:=dvl dvl_mode:=dvl_fused
 # 仅增加 DVL 话题，保留原有 MAVROS TF：
 roslaunch vuram_control AUV_ctrl_custom.launch use_dvl:=true dvl_mode:=dvl_raw
 ```
+
+## 只向 ArduSub 发送 DVL 速度，由飞控融合
+
+该入口针对已核查的本地 **ArduSub 4.2.0-dev（7088286e）**，与上面的两种 ROS 里程计独立。
+链路为：`/dvl/velocity → dvl_to_mavros_node → /mavlink/to → 飞控 EKF3`。
+仅发送三轴对底机体速度，不订阅 DVL 姿态、航向或原生 odom，不在主机运行 EKF。
+融合结果由飞控通过 `/mavros/local_position/odom` 返回；新入口自身不发布 `/dvl/odom` 或 TF。
+
+### 启动与 MAVROS 复用
+
+```bash
+cd ~/ardupilot_ws
+# 已安装 pymavlink 时可跳过；rosdep 对应依赖为 python3-pymavlink-pip
+python3 -m pip install --user pymavlink
+catkin_make --only-pkg-with-deps dvl_odometry
+source devel/setup.bash
+# 先用现有机器人入口启动 MAVROS，并确认 /mavros/state 的 connected=true
+# 再启动 DVL 速度驱动与转发节点：
+roslaunch dvl_odometry dvl_to_mavros.launch ip:=192.168.1.95
+# 若现有 DVL 驱动已在发布速度，避免第二条 TCP 连接：
+roslaunch dvl_odometry dvl_to_mavros.launch start_driver:=false
+```
+
+该 launch 不启动第二个 MAVROS，不启动压力桥、压力标定或 ROS 里程计，
+不会写飞控参数、解锁或切换飞行模式。在此入口中默认 `reset_on_start=false`、
+`velocity_rate=0`，无需 reset DVL 原生 odom 即可使用速度。
+自定义 MAVROS 命名空间时，按实际 ROS 图设置 `state_topic` 和 `mavlink_topic`；
+MAVROS 默认原始发送入口是 **`/mavlink/to`**，不是速度控制 setpoint 话题。
+无需启用 APM 默认禁用的 `vision_speed_estimate` 插件。
+
+### 报文、坐标和失效处理
+
+使用 MAVLink 2 `ardupilotmega` 的 `VISION_POSITION_DELTA`（ID **11011**）。
+报文内 `position_delta = 当前速度_FRD × Δt`，目标固件立即通过 `position_delta/Δt`
+还原机体速度；这只是速度协议适配，**没有累计位置，也没有使用设备原生位置**。
+ROS `/dvl/velocity` 已是 FLU，转发时执行 `(vx, vy, vz) → (vx, -vy, -vz)` 得到 FRD。
+默认假设设备输出已经对齐车体，保留原驱动对安装航向偏置的处理，不重复施加安装旋转。
+
+`angle_delta` 固定为零。已核查本地目标源码：该字段的派生角速度没有被此机体速度
+融合路径使用；转动和安装杆臂的速度补偿使用飞控自身 IMU。该约定限定于已验证版本，
+升级飞控后须重新检查 `AP_VisualOdom_Backend`、`writeBodyFrameOdom` 与 `FuseBodyVel`。
+[Blue Robotics 原 A50 集成](https://github.com/bluerobotics/ardusub-gitbook/blob/master/developers/dvl-integration.md)
+也采用这一增量接口；该旧文档中的 beta 状态与 PID 数值不作为本项目的新配置要求。
+
+仅在 MAVROS 已连接、原始 MAVLink 入口存在订阅者、DVL 已连接、速度有效、
+且 `/dvl/resetting=false` 时发送。第一份健康速度只建立时间基准，第二份开始发送。
+无效速度、错误 frame、过大的协方差、失锁、断连、重置或长间隔会暂停并清空基准；
+恢复后重新等待两份健康速度，不重置飞控位置。重复或倒序的量测被丢弃，不刷新健康时间。
+不重发旧速度，不发布补零速度，也不靠定时器伪造量测频率。
+
+协方差采用线速度 3×3 子矩阵，取 `σ = sqrt(最大特征值)` 作为保守标准差。
+质量值为 `confidence = 100 × (std_max - max(std_min, σ)) / (std_max - std_min)`；
+低于最小噪声的值按最小噪声处理，超过最大噪声则拒绝转发。
+目标固件此路径使用 `EK3_VIS_VERR_MIN/MAX` 根据 confidence 插值得到共同的三轴速度噪声，
+不是 `VISO_VEL_M_NSE`，也不能传递完整的各轴协方差。因此主机噪声上下限须与飞控一致。
+
+| launch 参数 | 默认 | 含义 |
+|---|---|---|
+| `start_driver` | `true` | false 时只启动转发节点，复用已有速度驱动 |
+| `ip` / `port` | `192.168.1.95` / `16171` | DVL TCP 地址 |
+| `velocity_topic` / `robot_frame` | `/dvl/velocity` / `base_link` | 输入必须为此机体系的 FLU 速度 |
+| `mavlink_topic` / `state_topic` | `/mavlink/to` / `/mavros/state` | 现有 MAVROS 的原始发送入口和连接状态 |
+| `connected_topic` / `velocity_valid_topic` / `resetting_topic` | `/dvl/connected` / `/dvl/velocity_valid` / `/dvl/resetting` | 驱动状态输入，可与速度话题一同重映射 |
+| `source_system` / `source_component` | `1` / `197` | MAVLink 消息来源，不是目标地址；system 与飞控一致，component 为视觉/惯性里程计组件 |
+| `vel_timeout` | `0.5` | 消息源时间戳最大年龄，秒；未来、零时间戳也拒绝 |
+| `max_interval` | `1.0` | 最大量测间隔，秒；超时后重新建立基准，也用作此入口驱动的速度超时 |
+| `min_input_rate` | `5.0` | 实际速度低于该 Hz 时报告 WARN，不补样 |
+| `velocity_std_min` / `velocity_std_max` | `0.1` / `0.9` | m/s，必须与 EK3_VIS_VERR_MIN/MAX 一致 |
+| `reset_on_start` / `velocity_rate` | `false` / `0` | 此入口不自动 reset；原生有效速度逐条发布 |
+| `reconnect_min_delay` / `reconnect_max_delay` | `1` / `30` | 驱动重连退避，秒 |
+
+`/diagnostics` 的 `dvl/fcu_velocity` 显示连接门控、实际输入/输出 Hz、延迟、间隔、
+质量、累计发送数和拒绝原因。**发送成功不代表飞控已接受或融合**，需要下面的飞控侧检查。
+A50 原生速度可能降到 2 Hz；此时仍按实际频率发送并降级诊断。目标 EKF 的初始化
+新鲜度检查约为 200 ms，VISO 健康超时约为 300 ms，不能保证低频下持续健康；
+必须在实际离底高度、延迟和声学环境中验证，不可把 2 Hz 重发成 20 Hz 当作有效量测。
+
+### 飞控参数：先在 QGC 手动设置
+
+仅适用于本地 4.2.0-dev。先保存原参数，在 QGC 的 Vehicle Setup → Parameters
+搜索以下参数，修改后重启飞控。主机 launch 不自动执行这些修改。
+
+| 参数 | 初始值或设置方式 |
+|---|---|
+| `EK3_ENABLE` / `EK2_ENABLE` / `AHRS_EKF_TYPE` | `1` / `0` / `3` |
+| `VISO_TYPE` | `1`，本版本通用 MAVLink 后端 |
+| `VISO_ORIENT` | `0`，主机已经提供车体 FRD 速度 |
+| `VISO_POS_X/Y/Z` | 实测 DVL 测量点相对车体参考点的位置，m；向前、向右、向下为正 |
+| `VISO_DELAY_MS` | 按实测传输/处理延迟调节，初始可使用固件默认 `10` ms |
+| `EK3_VIS_VERR_MIN` / `EK3_VIS_VERR_MAX` | `0.1` / `0.9` m/s，与主机噪声上下限一致 |
+| MAVROS 所连接端口的 `SERIALx_PROTOCOL` | 串口链路选择 `2`，MAVLink 2；不要盲目修改不相关端口 |
+
+例如 DVL 在参考点正下方约 10 cm，可先按实测设置 `VISO_POS_Z=0.10`。
+此路径的飞控观测模型会利用自身 IMU 和安装位置补偿旋转产生的速度；
+不要同时在主机重复补偿杆臂。侧向/前后偏移和飞控 IMU 的实际位置也应核对。
+
+选择下面一套主源配置：
+
+| 参数 | 无 GPS：DVL 相对定位 | 有 GPS：GPS 位置＋DVL 速度 |
+|---|---:|---:|
+| `EK3_SRC1_POSXY` | `0`（None，无水平位置观测） | `3`（GPS） |
+| `EK3_SRC1_VELXY` | `6`（ExternalNav） | `6`（ExternalNav） |
+| `EK3_SRC1_POSZ` | `1`（Baro/ArduSub 外置水压链路） | `1` |
+| `EK3_SRC1_VELZ` | `0` | `0` |
+| `EK3_SRC1_YAW` | `1`（Compass） | `1` |
+| `EK3_SRC_OPTIONS` | `0` | `0` |
+
+**本版本的机体速度路径仍融合 DVL 三轴！** `EK3_SRC1_VELZ=0` 仅避免配置另一条
+垂向速度源，不能禁用 `FuseBodyVel()` 内的 DVL z 速度。飞控压力计约束深度位置，
+磁罗盘约束航向；必须测试下潜时 DVL 垂向速度和压力深度是否一致。
+ROS 压力标定文件只影响 ROS 深度模式，飞控这里仍使用自身的水压计标定。
+
+无 GPS 时，EKF 根据 IMU 预测状态，再通过机体 DVL 速度约束速度误差，
+水平位置由校正后的速度持续传播，得到会漂移的相对位置，不要求 DVL 自身的 odom。
+这里的 `POSXY=0` 不等于关闭 EKF 位置估计；该版本会进入 body odometry 的 relative aiding。
+地图经纬度还需要地理原点：可由 GPS 建立，或向
+`/mavros/global_position/set_gp_origin`（`geographic_msgs/GeoPointStamped`）手动提供
+作业点的真实纬度、经度、海拔；本节点不生成虚构原点。
+
+GPS 与 DVL 可以同时使用：GPS 修正位置，DVL 修正速度，二者校正同一组 EKF 状态。
+若还需要同时使用 GPS 速度与 DVL 速度，可分别在源组中配置 GPS(3) 与 ExternalNav(6)
+速度，再开启 `EK3_SRC_OPTIONS` 的 bit 0（保留其他必要位）；这与同时融合两个位置观测不同。
+GPS 位置与 DVL 原生 odom 位置在本版本通过 `POSXY` 选择一个，不能仅靠这个参数同时融合两者。
+双位置融合需要额外设计，本入口没有发送 DVL 位置。
+
+需要水面/水下切换时，可把 GPS 配置放入 `SRC1`，把上述无 GPS 配置放入 `SRC2`
+（分别填写 POSXY/VELXY/POSZ/VELZ/YAW），由 `RCx_OPTION=90` 或
+`MAV_CMD_SET_EKF_SOURCE_SET`（42007）选择源组。GPS 丢失不等于已经自动切换；
+本节点不自动切组，也不修改原点或重置位置。切换及 GPS 恢复时应观察位置连续性。
+[ArduSub 源选择说明](https://ardupilot.org/sub/docs/common-ekf-sources.html)
+
+### 飞控侧验收与回归
+
+1. 确认 QGC 自身显示的压力深度、磁罗盘航向正常，再配置 EKF 并重启。
+2. 启动现有 MAVROS，再启动本 launch；检查 `/diagnostics` 的 `dvl/fcu_velocity`。
+3. QGC → Analyze Tools → MAVLink Inspector 检查飞控发出的 **`EKF_STATUS_REPORT`（193）**。
+   本地 4.2.0-dev 使用该消息，不应以缺少 `ESTIMATOR_STATUS`（230）判断转发失败。
+   观察 `EKF_VELOCITY_HORIZ`、`EKF_POS_HORIZ_REL`，有 GPS 时也检查 `EKF_POS_HORIZ_ABS`。
+   VISION_POSITION_DELTA 是发给飞控的输入，未被转发回 QGC 时不一定出现在 Inspector 中。
+   同时可检查 `SYS_STATUS.onboard_control_sensors_health` 的
+   `MAV_SYS_STATUS_SENSOR_VISION_POSITION` 位，它只表示视觉里程计输入健康，不等于已经参与融合。
+4. 查看飞控 STATUSTEXT 的 `started relative aiding` 与 `fusing odometry`，结合
+   `/mavros/local_position/odom` 和飞控日志中的速度创新检查，不能只依赖一次启动提示。
+5. 在水中验证静止、前后/左右运动、转弯、下潜、失锁、恢复、GPS 丢失与恢复。
+   尤其确认速度符号、压力深度约束、安装杆臂和真实量测频率。
+
+```bash
+# 单元/报文检查
+python3 -m pytest -q src/dvl_odometry/tests/test_velocity_bridge.py
+# 隔离 ROS/TCP 检查
+python3 -m pytest -q src/dvl_odometry/tests/test_ros_integration.py -k velocity_bridge
+# 本地 4.2.0-dev SITL + 真 MAVROS；仅在本机隔离端口仿真，不连接真机
+ARDUSUB_SITL_BINARY=~/ardupilot/build/sitl/bin/ardusub \
+  python3 -m pytest -q src/dvl_odometry/tests/test_ros_integration.py -k sitl_
+```
+
+SITL 的 DVL 输入来自 `SIM_STATE` 真值，与模拟运动匹配；不使用 EKF 自身输出冒充真值。
+仿真测试中的参数调整、强制解锁与手动控制仅发生在临时目录中的隔离 SITL，
+不属于该 launch 的运行行为。仿真验收不能代替真机水中精度和失锁恢复验收。
+本地回归覆盖无 GPS 相对辅助、直行/转弯/下潜、DVL 失锁恢复，以及 GPS 位置与 DVL
+速度共同工作时的 GPS 丢失、手动位置源切换和恢复。2 Hz 输入仍按约 2 Hz 转发并报告
+降级；SITL 实测上述视觉输入健康位会交替健康和超时，不能据此承诺真机低频融合持续有效。
 
 ## 数据、坐标与时间
 

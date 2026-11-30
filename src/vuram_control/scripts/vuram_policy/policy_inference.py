@@ -6,7 +6,8 @@ policy conditioned on a GRU history encoder (latent z = 0 until `valid`
 reaches the encoder context length). Obs and encoder normalization are
 folded into the module; raw physical units go in. The collect reference mode
 adds continuous real-robot figure8 episodes, HDF5 spooling and boundary-only
-model updates. Legacy internal/external reference modes retain their loops.
+model updates. External references share the PD tracking lifecycle; the legacy
+internal reference loop remains available.
 
 动作契约（VND v4）：a[5] = 归一化机体力/力矩 [X,Y,Z,K,N]（无俯仰）。
 经 ThrusterInterface.set_wrench_action 直接映射到 6DOF 通道 PWM
@@ -21,7 +22,6 @@ import os
 import numpy as np
 import rospy
 from mavros_msgs.srv import ParamPull
-from nav_msgs.msg import Odometry
 from std_msgs.msg import Bool
 
 from control import tracking_node
@@ -160,7 +160,7 @@ def _history_tensor(history, context_len, history_dim):
 
 
 def run_collection_node(model_dir, spec, episode_len_s):
-    """Supply prepared policies to the shared figure8 tracking lifecycle."""
+    """Supply prepared policies to the shared collection/external tracking lifecycle."""
     def source_factory(contract, model_root):
         device = rospy.get_param('~device', 'cpu')
         inference_threads = rospy.get_param('~inference_threads', 1)
@@ -199,13 +199,12 @@ def run_policy_node(model_dir, spec_path, ref_family='',
     spec = load_spec(spec_path)
     odom_topic = rospy.get_param('~odom_topic', '/mavros/local_position/odom')
     twist_in_world = rospy.get_param('~twist_in_world', False)
-    # Collection is dispatched before the legacy single-snapshot loader.
+    # Shared tracking modes are dispatched before the legacy internal loop.
     ref_source = rospy.get_param('~ref_source', 'internal')
-    if ref_source == 'collect':
+    if ref_source in ('collect', 'external'):
         run_collection_node(model_dir, spec, episode_len_s)
         return
-    ref_topic = rospy.get_param('~ref_topic', '/planning/reference_odom')
-    if ref_source not in ('internal', 'external'):
+    if ref_source != 'internal':
         rospy.logfatal('bad ~ref_source %r (expected internal|external|collect)',
                        ref_source)
         return
@@ -286,11 +285,6 @@ def run_policy_node(model_dir, spec_path, ref_family='',
         thrusters.set_zero()
         return
 
-    if ref_source == 'external':
-        _run_external_ref_loop(inference, thrusters, pose, viz, spec,
-                               ref_topic)
-        return
-
     # anchor the reference trajectory at the vehicle's actual start pose
     # (the deploy loop does not teleport the vehicle toward the reference)
     snap = pose.step()
@@ -344,69 +338,4 @@ def run_policy_node(model_dir, spec_path, ref_family='',
     thrusters.set_zero()
     mean_err = float(np.mean(pos_errors)) if pos_errors else 0.0
     rospy.loginfo('deploy done: steps=%d mean_pos_err=%.3f m',
-                  step_i, mean_err)
-
-
-def _run_external_ref_loop(inference, thrusters, pose, viz, spec, ref_topic):
-    """外部参考模式：订阅参考 Odometry（pos + quat + vel + w_z），
-    无限运行至关机。无参考消息时回中并等待（配合 1 s 看门狗语义）。
-    episode_len_s/ref_family/ref_seed 在本模式被忽略。
-
-    参考位置/姿态与线速度使用同一世界系；此处由模型的观测编码完成
-    机体系转换。当前训练包含 setpoint，支持规划器到达终点后的静止参考。
-    """
-    ref_msg = {'msg': None}
-    rospy.Subscriber(ref_topic, Odometry, lambda m: ref_msg.update(msg=m),
-                     queue_size=5)
-
-    a_prev = np.zeros(spec['a_dim'])
-    context_len, history_dim = inference.history_shape
-    history = []
-    pos_errors = []
-    step_i = 0
-    rospy.loginfo('deploying policy v%s (ref_source=external, ref_topic=%s, '
-                  'episode_len_s ignored)',
-                  inference.version, ref_topic)
-
-    rate = rospy.Rate(spec['control_rate'])
-    while not rospy.is_shutdown():
-        snap = pose.step()
-        if snap is None:
-            rate.sleep()
-            continue
-        m = ref_msg['msg']
-        if m is None:
-            rospy.logwarn_throttle(5, 'no reference on %s yet; holding '
-                                   'neutral', ref_topic)
-            thrusters.set_zero()
-            rate.sleep()
-            continue
-        q = m.pose.pose.orientation
-        pos = np.array([m.pose.pose.position.x,
-                        m.pose.pose.position.y,
-                        m.pose.pose.position.z])
-        quat = np.array([q.w, q.x, q.y, q.z])   # xyzw -> wxyz
-        vel = np.array([m.twist.twist.linear.x,
-                        m.twist.twist.linear.y,
-                        m.twist.twist.linear.z])
-        ref11 = build_ref11(pos, quat, vel,
-                            float(m.twist.twist.angular.z))
-        s = snap['state']
-        obs = inference.observe(s, ref11, a_prev, spec['obs_layout'])
-        h = _history_tensor(history, context_len, history_dim)
-        a = inference.step(obs, h, len(history))
-        a = np.clip(a, -1.0, 1.0)
-        thrusters.set_wrench_action(a)
-        history.append(np.concatenate((s, a)).astype(np.float32))
-        history = history[-context_len:]
-        a_prev = a
-        pos_errors.append(float(np.linalg.norm(ref11[0:3] - s[10:13])))
-        if step_i % 10 == 0:
-            viz.add_actual_point(s[10:13])
-        step_i += 1
-        rate.sleep()
-
-    thrusters.set_zero()
-    mean_err = float(np.mean(pos_errors)) if pos_errors else 0.0
-    rospy.loginfo('external ref loop done: steps=%d mean_pos_err=%.3f m',
                   step_i, mean_err)

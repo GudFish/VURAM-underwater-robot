@@ -75,11 +75,16 @@ def record_lap(contract, spec, policy=None, duration=30., iteration=0):
 
 
 @pytest.mark.parametrize('yaw', [-2., 0., 1.3])
-def test_figure8_anchor_plane_closure_speed_and_heading(yaw):
+@pytest.mark.parametrize('z_offset', [0., -.5, .4])
+def test_figure8_anchor_plane_closure_speed_and_heading(yaw, z_offset):
     state = state_at(pos=(-4., 7., -.3), yaw=yaw)
-    curve = FixedFigure8(state)
+    original = state.copy()
+    curve = FixedFigure8(state, z_offset=z_offset)
     start = curve.get_ref(curve.params, 0.)
-    np.testing.assert_allclose(start[0], state[10:13])
+    np.testing.assert_allclose(start[0], state[10:13] + [0., 0., z_offset])
+    np.testing.assert_array_equal(state, original)
+    np.testing.assert_array_equal(curve.params['anchor_position'], state[10:13])
+    assert curve.params['z_offset_m'] == z_offset
     np.testing.assert_allclose(quat_to_R(start[1]), quat_to_R(state[6:10]), atol=1e-14)
     for duration in (30., 60.):
         for actual, expected in zip(curve.get_ref(curve.params, duration), start):
@@ -95,15 +100,18 @@ def test_figure8_anchor_plane_closure_speed_and_heading(yaw):
 
 
 @pytest.mark.parametrize('kwargs', [dict(duration=0), dict(speed=-1), dict(ratio=0),
-                                  dict(speed=float('nan')), dict(duration=.001)])
+                                  dict(speed=float('nan')), dict(duration=.001),
+                                  dict(z_offset=float('nan')), dict(z_offset=float('inf')),
+                                  dict(z_offset=-float('inf'))])
 def test_invalid_trajectory_rejected(kwargs):
     with pytest.raises(ValueError):
         FixedFigure8(state_at(), **kwargs)
 
 
-def test_figure8_parameters_reconstruct_in_training_generator(contract):
+@pytest.mark.parametrize('z_offset', [0., -.5, .4])
+def test_figure8_parameters_reconstruct_in_training_generator(contract, z_offset):
     from auv_learning.task.references import ReferenceGenerator
-    curve = FixedFigure8(state_at(), duration=30.02, speed=.4, ratio=.7)
+    curve = FixedFigure8(state_at(), duration=30.02, speed=.4, ratio=.7, z_offset=z_offset)
     assert curve.duration == 30.
     generator = ReferenceGenerator()
     for t in np.linspace(0, curve.duration, 80):
@@ -522,16 +530,18 @@ def test_collect_dispatch_preserves_external_and_internal_entrypoints(spec):
 
 @pytest.mark.parametrize('save_data', [True, False])
 @pytest.mark.parametrize('controller_kind', ['policy', 'pd'])
-@pytest.mark.parametrize('disconnect,check_imu,odom_hz,imu_hz,rollback', [
-    (False, False, 20., 20., False), (False, True, 20., 20., False),
-    (True, True, 20., 20., False), (False, True, 4., 30., False),
-    (False, True, 30., 4., False), (False, True, 20., 20., True),
+@pytest.mark.parametrize('disconnect,check_imu,odom_hz,imu_hz,rollback,z_offset', [
+    (False, False, 20., 20., False, 0.), (False, True, 20., 20., False, 0.),
+    (True, True, 20., 20., False, 0.), (False, True, 4., 30., False, 0.),
+    (False, True, 30., 4., False, 0.), (False, True, 20., 20., True, 0.),
+    (False, False, 20., 20., False, -.5), (False, False, 20., 20., False, .4),
 ])
 def test_runtime_waits_for_arming_switches_only_between_laps_and_drains_h5(contract, spec,
                                                                          tmp_path, monkeypatch,
                                                                          disconnect, check_imu,
                                                                          odom_hz, imu_hz, rollback,
-                                                                         save_data, controller_kind):
+                                                                         save_data, controller_kind,
+                                                                         z_offset):
     from vuram_policy import policy_inference
     commands, zeros, errors = [], [], []
     state = SimpleNamespace(connected=True, armed=False, mode='MANUAL')
@@ -647,7 +657,8 @@ def test_runtime_waits_for_arming_switches_only_between_laps_and_drains_h5(contr
 
     params = {'~learning_root': str(LEARNING_ROOT), '~data_dir': str(tmp_path / 'inbox'),
               '~model_dir': '', '~wait_param_list': True, '~viz': False,
-              '~check_mavros_imu': check_imu, '~save_data': save_data}
+              '~check_mavros_imu': check_imu, '~save_data': save_data,
+              '~ref_z_offset': z_offset}
     monkeypatch.setattr(node.rospy, 'get_param', lambda key, default=None: params.get(key, default))
     monkeypatch.setattr(node.rospy, 'is_shutdown', lambda: len(commands) >= 9 or clock.now > 5.)
     monkeypatch.setattr(node.rospy, 'on_shutdown', Mock())
@@ -717,8 +728,13 @@ def test_runtime_waits_for_arming_switches_only_between_laps_and_drains_h5(contr
     assert [b.attrs['policy_version'] for b in bundles] == ([7, 8] if controller_kind == 'policy' else [-1, -1])
     assert [b.attrs['controller_type'] for b in bundles] == [controller_kind, controller_kind]
     assert [b.n_steps for b in bundles] == [5, 5]
-    np.testing.assert_array_equal(bundles[0].arrays['state'][0, 10:13],
-                                  bundles[0].arrays['ref'][0, :3])
+    anchor_position = bundles[0].arrays['state'][0, 10:13]
+    np.testing.assert_allclose(bundles[0].arrays['ref'][0, :3],
+                               anchor_position + [0., 0., z_offset])
+    for bundle in bundles:
+        assert bundle.attrs['ref']['z_offset_m'] == z_offset
+        np.testing.assert_allclose(bundle.attrs['ref']['anchor_position'], anchor_position)
+        np.testing.assert_allclose(bundle.arrays['ref'][:, 2], anchor_position[2] + z_offset)
     np.testing.assert_array_equal(bundles[0].arrays['state'][-1], bundles[1].arrays['state'][0])
     np.testing.assert_array_equal(bundles[0].arrays['motor_force_pre'][-1],
                                   bundles[1].arrays['motor_force_pre'][0])
@@ -754,7 +770,7 @@ def test_launch_expansion_custom_topics_empty_model_dir_and_external_compatibili
     assert infer.required and '--episode_len_s 30.0' in infer.args
     external = roslaunch.config.ROSLaunchConfig()
     roslaunch.xmlloader.XmlLoader().load(
-        str(PACKAGE.parent / 'vuram_planning/launch/policy_goal_deploy.launch'), external,
+        str(PACKAGE.parent / 'vuram_planning/launch/goal_deploy.launch'), external,
         argv=['enable_rviz:=false'], verbose=False)
     assert external.params['/policy_inference/ref_source'].value == 'external'
     custom_odom = roslaunch.config.ROSLaunchConfig()
