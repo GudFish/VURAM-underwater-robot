@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
-"""Send real DVL body velocities to an existing MAVROS connection (no ROS EKF)."""
+"""Send real DVL velocities and DR pose to an existing MAVROS connection.
+
+Velocity goes out as VISION_POSITION_DELTA (body-frame odometry -> EKF3 speed
+aiding). With ~send_position the driver's dead-reckoning pose is also sent as
+VISION_POSITION_ESTIMATE (NED/FRD), which is what EK3_SRC1_POSXY=6
+(ExternalNav) requires: delta messages carry velocity only, never position.
+"""
 import threading
 import time
 from collections import deque
 
 import numpy as np
 import rospy
-from geometry_msgs.msg import TwistWithCovarianceStamped
+from geometry_msgs.msg import PoseWithCovarianceStamped, TwistWithCovarianceStamped
 from mavros_msgs.msg import Mavlink, State
 from std_msgs.msg import Bool
 
+from dvl_odometry.pose_bridge import PoseEncoder
 from dvl_odometry.ros_support import Diagnostics, positive_param
 from dvl_odometry.velocity_bridge import VelocityEncoder, mavlink_fields
 
@@ -26,13 +33,26 @@ class DvlToMavros:
             timeout=self.timeout, max_interval=positive_param('max_interval', 1.),
             velocity_std_min=positive_param('velocity_std_min', .1),
             velocity_std_max=positive_param('velocity_std_max', .9))
-        self.flags = dict(mavros=False, connected=None, velocity_valid=None, resetting=None)
+        self.send_position = bool(rospy.get_param('~send_position', True))
+        self.pose = (PoseEncoder(
+            source_system=rospy.get_param('~source_system', 1),
+            source_component=rospy.get_param('~source_component', 197),
+            timeout=positive_param('pose_timeout', self.timeout),
+            position_std_min=positive_param('position_std_min', .2))
+            if self.send_position else None)
+        self.flags = dict(mavros=False, connected=None, velocity_valid=None, resetting=None,
+                          dr_valid=None)
         self.not_before_ns = 0
+        self.pose_not_before_ns = 0
+        self.pose_reset_counter = 0
         self.last_now_ns = None
         self.last_sample_wall = self.last_sent_wall = None
+        self.last_pose_wall = self.last_pose_sent_wall = None
         self.last_delay = None
         self.input_times, self.output_times = deque(maxlen=300), deque(maxlen=300)
+        self.pose_input_times, self.pose_output_times = deque(maxlen=300), deque(maxlen=300)
         self.sent, self.rejected = 0, 0
+        self.pose_sent, self.pose_rejected = 0, 0
         self.mavlink_topic = rospy.get_param('~mavlink_topic', '/mavlink/to')
         self.velocity_topic = rospy.get_param('~velocity_topic', '/dvl/velocity')
         self.publisher = rospy.Publisher(self.mavlink_topic, Mavlink, queue_size=1)
@@ -47,11 +67,22 @@ class DvlToMavros:
                 lambda msg, key=key: self.flag(key, msg.data), queue_size=1))
         self.subscribers.append(rospy.Subscriber(self.velocity_topic, TwistWithCovarianceStamped,
                                                self.observe, queue_size=1, tcp_nodelay=True))
+        if self.pose is not None:
+            self.pose_topic = rospy.get_param('~pose_topic', '/dvl/dead_reckoning')
+            self.subscribers.append(rospy.Subscriber(
+                rospy.get_param('~dr_valid_topic', '/dvl/dr_valid'), Bool, self.dr_flag, queue_size=1))
+            self.subscribers.append(rospy.Subscriber(
+                self.pose_topic, PoseWithCovarianceStamped, self.observe_pose,
+                queue_size=1, tcp_nodelay=True))
         self.last_diagnostic_wall = -float('inf')
         self.timer = rospy.Timer(rospy.Duration(.1), self.tick)
-        rospy.loginfo('DVL velocity -> %s: VISION_POSITION_DELTA, three axes, no DVL pose/yaw; '
+        rospy.loginfo('DVL velocity -> %s: VISION_POSITION_DELTA, three axes; '
                       'firmware noise limits must match %.3f..%.3f m/s', self.mavlink_topic,
                       self.encoder.std_min, self.encoder.std_max)
+        if self.pose is not None:
+            rospy.loginfo('DVL pose %s -> %s: VISION_POSITION_ESTIMATE (NED/FRD); '
+                          'use EK3_SRC1_POSXY=6 to fuse it as external-nav position',
+                          self.pose_topic, self.mavlink_topic)
 
     def gate_reason(self):
         for key in ('mavros', 'connected', 'velocity_valid'):
@@ -63,15 +94,36 @@ class DvlToMavros:
             return 'no MAVROS subscriber on '+self.mavlink_topic
         return None
 
+    def pose_gate_reason(self):
+        # Dead-reckoning pose has no velocity-validity requirement: a lost
+        # bottom track leaves the DR anchor usable even when velocity is not.
+        for key in ('mavros', 'connected'):
+            if self.flags[key] is not True:
+                return 'waiting for healthy '+key+' status'
+        if self.flags['resetting'] is not False:
+            return 'waiting for DVL reset completion/status'
+        if self.flags['dr_valid'] is not True:
+            return 'waiting for healthy dr_valid status'
+        if self.publisher.get_num_connections() == 0:
+            return 'no MAVROS subscriber on '+self.mavlink_topic
+        return None
+
     def clock(self):
         now = rospy.Time.now().to_nsec()
         if self.last_now_ns is not None and now < self.last_now_ns:
             self.not_before_ns = now
+            self.pose_not_before_ns = now
             self.encoder.highest_stamp_ns = None
             self.encoder.last_now_ns = None
             self.encoder.clear('ROS clock moved backwards')
+            if self.pose is not None:
+                self.pose.highest_stamp_ns = None
+                self.pose.last_now_ns = None
+                self.pose.clear('ROS clock moved backwards')
             self.input_times.clear()
             self.output_times.clear()
+            self.pose_input_times.clear()
+            self.pose_output_times.clear()
         self.last_now_ns = now
         return now
 
@@ -79,11 +131,67 @@ class DvlToMavros:
         if rospy.core.is_shutdown_requested():
             return
         with self.lock:
+            if key == 'resetting' and value and self.flags[key] is not True:
+                # A DR reset restarts the pose at the origin; tell the EKF.
+                self.pose_reset_counter = (self.pose_reset_counter+1) % 256
             self.flags[key] = bool(value)
             reason = self.gate_reason()
             if reason:
                 self.encoder.clear(reason)
                 self.not_before_ns = self.clock()
+            if self.pose is not None:
+                reason = self.pose_gate_reason()
+                if reason:
+                    self.pose.clear(reason)
+                    self.pose_not_before_ns = self.last_now_ns
+
+    def dr_flag(self, message):
+        if rospy.core.is_shutdown_requested():
+            return
+        with self.lock:
+            self.flags['dr_valid'] = bool(message.data)
+            if self.pose is not None:
+                reason = self.pose_gate_reason()
+                if reason:
+                    self.pose.clear(reason)
+                    self.pose_not_before_ns = self.clock()
+
+    def observe_pose(self, message):
+        if rospy.core.is_shutdown_requested() or self.pose is None:
+            return
+        with self.lock:
+            now = self.clock()
+            reason = self.pose_gate_reason()
+            if reason:
+                self.pose.clear(reason)
+                return
+            stamp = message.header.stamp.to_nsec()
+            if stamp < self.pose_not_before_ns:
+                self.pose_rejected += 1
+                self.pose.clear('queued pose predates input failure')
+                return
+            pose = message.pose.pose
+            previous = self.pose.highest_stamp_ns
+            wire = self.pose.observe(
+                stamp, now,
+                [pose.position.x, pose.position.y, pose.position.z],
+                [pose.orientation.x, pose.orientation.y,
+                 pose.orientation.z, pose.orientation.w],
+                np.asarray(message.pose.covariance).reshape(6, 6),
+                self.pose_reset_counter)
+            if self.pose.highest_stamp_ns != previous and self.pose.last_stamp_ns == stamp:
+                self.last_pose_wall = time.monotonic()
+                self.pose_input_times.append(self.last_pose_wall)
+            if wire is None:
+                if self.pose.last_reason != 'duplicate or out-of-order pose':
+                    self.pose_rejected += 1
+                return
+            output = Mavlink(**mavlink_fields(wire))
+            output.header = message.header
+            self.publisher.publish(output)
+            self.pose_sent += 1
+            self.last_pose_sent_wall = time.monotonic()
+            self.pose_output_times.append(self.last_pose_sent_wall)
 
     def observe(self, message):
         if rospy.core.is_shutdown_requested():
@@ -140,6 +248,14 @@ class DvlToMavros:
             elif (self.last_sample_wall is not None and
                   now-self.last_sample_wall > self.encoder.max_interval_ns*1e-9):
                 self.encoder.clear('DVL velocity stream stale; forwarding paused')
+            if self.pose is not None:
+                pose_reason = self.pose_gate_reason()
+                if pose_reason:
+                    self.pose.clear(pose_reason)
+                    self.pose_not_before_ns = self.last_now_ns
+                elif (self.last_pose_wall is not None and
+                      now-self.last_pose_wall > self.pose.timeout_ns*1e-9):
+                    self.pose.clear('DVL pose stream stale; position forwarding paused')
             if now-self.last_diagnostic_wall < 1.:
                 return
             self.last_diagnostic_wall = now
@@ -151,8 +267,23 @@ class DvlToMavros:
                 text += '; actual velocity rate below %.1f Hz' % self.min_rate
             healthy = (not reason and fresh and input_hz >= self.min_rate and
                        self.encoder.last_reason.startswith('forwarding'))
+            fields = {}
+            if self.pose is not None:
+                pose_hz = self.rate(self.pose_input_times, now)
+                pose_fresh = (self.last_pose_sent_wall is not None and
+                              now-self.last_pose_sent_wall <= self.pose.timeout_ns*1e-9)
+                if pose_reason:
+                    text += '; pose: '+pose_reason
+                elif not pose_fresh:
+                    text += '; pose: stale or never sent'
+                healthy = healthy and pose_fresh and self.pose.last_reason.startswith('forwarding')
+                fields = dict(pose_sent=self.pose_sent, pose_rejected=self.pose_rejected,
+                              pose_input_hz=round(pose_hz, 2),
+                              pose_output_hz=round(self.rate(self.pose_output_times, now), 2),
+                              pose_reset_counter=self.pose_reset_counter)
             self.diagnostics.send(
-                0 if healthy else 1, text, **self.flags, sent=self.sent, rejected=self.rejected,
+                0 if healthy else 1, text, **dict(self.flags, **fields),
+                sent=self.sent, rejected=self.rejected,
                 input_hz=round(input_hz, 2), output_hz=round(self.rate(self.output_times, now), 2),
                 interval_s=self.encoder.last_interval, velocity_std=self.encoder.last_std,
                 confidence=self.encoder.last_confidence, delay_s=self.last_delay, mavlink_topic=self.mavlink_topic,

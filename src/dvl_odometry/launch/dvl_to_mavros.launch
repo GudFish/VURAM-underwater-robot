@@ -4,12 +4,22 @@
   <arg name="start_driver" default="true"/>
   <arg name="ip" default="192.168.1.95"/>
   <arg name="port" default="16171"/>
-  <arg name="reset_on_start" default="false"/>
+  <arg name="reset_on_start" default="true"/>
   <arg name="velocity_rate" default="0.0"/>
   <arg name="robot_frame" default="base_link"/>
   <arg name="velocity_topic" default="/dvl/velocity"/>
   <arg name="mavlink_topic" default="/mavlink/to"/>
   <arg name="state_topic" default="/mavros/state"/>
+  <!-- Position forwarding: EK3_SRC1_POSXY=6 (ExternalNav) needs a position
+       message, which VISION_POSITION_DELTA does not provide. The DR pose is
+       sent as VISION_POSITION_ESTIMATE (NED/FRD). Pose z comes from DVL DR
+       (no depth sensor), so keep EK3_SRC1_POSZ on the pressure/baro source.
+       Set send_position:=false for a velocity-only bridge. -->
+  <arg name="send_position" default="true"/>
+  <arg name="pose_topic" default="/dvl/dead_reckoning"/>
+  <arg name="dr_valid_topic" default="/dvl/dr_valid"/>
+  <arg name="position_std_min" default="0.2"/>
+  <arg name="pose_timeout" default="0.5"/>
   <arg name="connected_topic" default="/dvl/connected"/>
   <arg name="velocity_valid_topic" default="/dvl/velocity_valid"/>
   <arg name="resetting_topic" default="/dvl/resetting"/>
@@ -55,5 +65,10 @@
     <param name="min_input_rate" value="$(arg min_input_rate)"/>
     <param name="velocity_std_min" value="$(arg velocity_std_min)"/>
     <param name="velocity_std_max" value="$(arg velocity_std_max)"/>
+    <param name="send_position" type="bool" value="$(arg send_position)"/>
+    <param name="pose_topic" value="$(arg pose_topic)"/>
+    <param name="dr_valid_topic" value="$(arg dr_valid_topic)"/>
+    <param name="position_std_min" value="$(arg position_std_min)"/>
+    <param name="pose_timeout" value="$(arg pose_timeout)"/>
   </node>
 </launch>

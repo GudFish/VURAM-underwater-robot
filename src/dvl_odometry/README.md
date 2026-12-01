@@ -52,12 +52,13 @@ roslaunch vuram_control AUV_ctrl_custom.launch odom_source:=dvl dvl_mode:=dvl_fu
 roslaunch vuram_control AUV_ctrl_custom.launch use_dvl:=true dvl_mode:=dvl_raw
 ```
 
-## 只向 ArduSub 发送 DVL 速度，由飞控融合
+## 只向 ArduSub 发送 DVL 速度/位姿，由飞控融合
 
 该入口针对已核查的本地 **ArduSub 4.2.0-dev（7088286e）**，与上面的两种 ROS 里程计独立。
-链路为：`/dvl/velocity → dvl_to_mavros_node → /mavlink/to → 飞控 EKF3`。
-仅发送三轴对底机体速度，不订阅 DVL 姿态、航向或原生 odom，不在主机运行 EKF。
-融合结果由飞控通过 `/mavros/local_position/odom` 返回；新入口自身不发布 `/dvl/odom` 或 TF。
+链路为：`/dvl/velocity → 速度转发`、`/dvl/dead_reckoning → 位置转发 → /mavlink/to → 飞控 EKF3`。
+速度用 `VISION_POSITION_DELTA`（只提供速度观测），位置用 `VISION_POSITION_ESTIMATE`
+（NED/FRD，提供 `EK3_SRC1_POSXY=6` 所需的位置观测）。不在主机运行 EKF，也不发布
+`/dvl/odom` 或 TF；融合结果由飞控通过 `/mavros/local_position/odom` 返回。
 
 ### 启动与 MAVROS 复用
 
@@ -107,6 +108,30 @@ ROS `/dvl/velocity` 已是 FLU，转发时执行 `(vx, vy, vz) → (vx, -vy, -vz
 目标固件此路径使用 `EK3_VIS_VERR_MIN/MAX` 根据 confidence 插值得到共同的三轴速度噪声，
 不是 `VISO_VEL_M_NSE`，也不能传递完整的各轴协方差。因此主机噪声上下限须与飞控一致。
 
+### 位置转发：VISION_POSITION_ESTIMATE
+
+`VISION_POSITION_DELTA` **只提供速度，不提供位置**；`EK3_SRC1_POSXY=6`
+（ExternalNav）要求位置观测，否则 EKF 的 `pos_horiz_abs` 永远为 False、飞控
+不发布 `LOCAL_POSITION_NED`（表现为 `/mavros/local_position/odom` 无输出、
+RViz RobotModel 红色）。因此 `send_position=true`（默认）时，节点还把
+`/dvl/dead_reckoning`（A50 原生航位推算位姿）转成 `VISION_POSITION_ESTIMATE`（ID **102**）：
+
+- 位置 ENU→NED：`(x,y,z)_ned = (y,x,-z)_enu`
+- 姿态：ENU/FLU 四元数 → `R_ned_frd = C·R·diag(1,-1,-1)` → roll/pitch/yaw（rad）
+- 协方差：位置 3×3 旋转到 NED 后取对角（下限 `position_std_min`），姿态块取最大值
+- 门控：MAVROS 已连接、DVL 已连接、`/dvl/dr_valid=true`、非复位中；不要求速度有效
+- DVL 重置时 `reset_counter` 递增，提示 EKF 位置源已重置
+
+**深度注意**：A50 没有压力传感器，DR 的 z 只是垂向速度积分，不可靠。
+保持 `EK3_SRC1_POSZ=1`（飞控水压计/Baro）约束深度；不要把 POSZ 设为 6。
+位置原点 = DVL 最近一次 reset 的位置；`reset_on_start:=true` 可让每次启动从原点开始。
+
+| launch 参数 | 默认 | 含义 |
+|---|---|---|
+| `send_position` | `true` | false 时只转发速度（旧行为） |
+| `pose_topic` / `dr_valid_topic` | `/dvl/dead_reckoning` / `/dvl/dr_valid` | 位置输入与有效性标志 |
+| `position_std_min` / `pose_timeout` | `0.2` m / `0.5` s | 位置噪声下限与时间戳最大年龄 |
+
 | launch 参数 | 默认 | 含义 |
 |---|---|---|
 | `start_driver` | `true` | false 时只启动转发节点，复用已有速度驱动 |
@@ -147,16 +172,25 @@ A50 原生速度可能降到 2 Hz；此时仍按实际频率发送并降级诊�
 此路径的飞控观测模型会利用自身 IMU 和安装位置补偿旋转产生的速度；
 不要同时在主机重复补偿杆臂。侧向/前后偏移和飞控 IMU 的实际位置也应核对。
 
+**`VISO_TYPE`、`VISO_ORIENT` 修改后必须重启飞控**：`AP_VisualOdom` 后端只在
+启动时按参数创建，不重启时报文能到达但 EKF 完全不会融合（`pos_horiz_abs`
+保持 False）。本地实测必须执行。
+
 选择下面一套主源配置：
 
-| 参数 | 无 GPS：DVL 相对定位 | 有 GPS：GPS 位置＋DVL 速度 |
+| 参数 | 无 GPS：DVL 位置＋速度 | 有 GPS：GPS 位置＋DVL 速度 |
 |---|---:|---:|
-| `EK3_SRC1_POSXY` | `0`（None，无水平位置观测） | `3`（GPS） |
+| `EK3_SRC1_POSXY` | `6`（ExternalNav，需要 `send_position=true`） | `3`（GPS） |
 | `EK3_SRC1_VELXY` | `6`（ExternalNav） | `6`（ExternalNav） |
 | `EK3_SRC1_POSZ` | `1`（Baro/ArduSub 外置水压链路） | `1` |
-| `EK3_SRC1_VELZ` | `0` | `0` |
+| `EK3_SRC1_VELZ` | `0` 或 `6` | `0` |
 | `EK3_SRC1_YAW` | `1`（Compass） | `1` |
 | `EK3_SRC_OPTIONS` | `0` | `0` |
+
+`POSXY=6` + 位置转发是本版本已验证的水下定位组合：EKF 水平位置由 DVL 原生
+DR 位姿约束，速度由 `VISION_POSITION_DELTA` 约束，深度由飞控水压计约束。
+本地实测 `EKF_STATUS_REPORT.flags=0x33F`（`pos_horiz_abs=True`），
+`LOCAL_POSITION_NED` 40 Hz，RViz RobotModel 正常。
 
 **本版本的机体速度路径仍融合 DVL 三轴！** `EK3_SRC1_VELZ=0` 仅避免配置另一条
 垂向速度源，不能禁用 `FuseBodyVel()` 内的 DVL z 速度。飞控压力计约束深度位置，
@@ -173,8 +207,8 @@ ROS 压力标定文件只影响 ROS 深度模式，飞控这里仍使用自身�
 GPS 与 DVL 可以同时使用：GPS 修正位置，DVL 修正速度，二者校正同一组 EKF 状态。
 若还需要同时使用 GPS 速度与 DVL 速度，可分别在源组中配置 GPS(3) 与 ExternalNav(6)
 速度，再开启 `EK3_SRC_OPTIONS` 的 bit 0（保留其他必要位）；这与同时融合两个位置观测不同。
-GPS 位置与 DVL 原生 odom 位置在本版本通过 `POSXY` 选择一个，不能仅靠这个参数同时融合两者。
-双位置融合需要额外设计，本入口没有发送 DVL 位置。
+GPS 位置与 DVL 位置在本版本通过 `POSXY` 选择一个，不能仅靠这个参数同时融合两者。
+双位置融合需要额外设计。
 
 需要水面/水下切换时，可把 GPS 配置放入 `SRC1`，把上述无 GPS 配置放入 `SRC2`
 （分别填写 POSXY/VELXY/POSZ/VELZ/YAW），由 `RCx_OPTION=90` 或
