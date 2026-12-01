@@ -16,7 +16,7 @@ This catkin workspace provides ROS1 drivers, robot models, motion control, traje
 
 VURAM is an underwater robot platform for research in underwater perception, localization, motion control, and target tracking. Its onboard sensors include a forward-looking sonar and a Water Linked DVL A50.
 
-For details on the robot's design, see the [VURAM design website](https://gudfish.github.io/).
+For details on the robot's design, see the [VURAM design website](https://gudfish.github.io/blog/).
 
 ## 3. Package Overview
 
