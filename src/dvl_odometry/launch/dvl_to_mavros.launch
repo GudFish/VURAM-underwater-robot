@@ -20,6 +20,20 @@
   <arg name="dr_valid_topic" default="/dvl/dr_valid"/>
   <arg name="position_std_min" default="0.2"/>
   <arg name="pose_timeout" default="0.5"/>
+  <!-- Host-side GPS anchor: while the GPS fix is healthy (fix_type / sats /
+       HDOP gate, settled) the forwarded DVL position tracks the GPS frame via
+       a slow offset filter; any degradation freezes the offset immediately so
+       a dive continues from the last GPS-corrected point. No EKF source
+       switching, so the position never jumps. Depth is never anchored. -->
+  <arg name="gps_anchor" default="true"/>
+  <arg name="gps_topic" default="/mavros/gpsstatus/gps1/raw"/>
+  <arg name="gp_origin_topic" default="/mavros/global_position/gp_origin"/>
+  <arg name="gps_min_fix_type" default="3"/>
+  <arg name="gps_min_satellites" default="10"/>
+  <arg name="gps_max_hdop" default="1.5"/>
+  <arg name="gps_settle_s" default="3.0"/>
+  <arg name="gps_anchor_tau_s" default="10.0"/>
+  <arg name="gps_anchor_max_snap_m" default="2.0"/>
   <arg name="connected_topic" default="/dvl/connected"/>
   <arg name="velocity_valid_topic" default="/dvl/velocity_valid"/>
   <arg name="resetting_topic" default="/dvl/resetting"/>
@@ -70,5 +84,14 @@
     <param name="dr_valid_topic" value="$(arg dr_valid_topic)"/>
     <param name="position_std_min" value="$(arg position_std_min)"/>
     <param name="pose_timeout" value="$(arg pose_timeout)"/>
+    <param name="gps_anchor" type="bool" value="$(arg gps_anchor)"/>
+    <param name="gps_topic" value="$(arg gps_topic)"/>
+    <param name="gp_origin_topic" value="$(arg gp_origin_topic)"/>
+    <param name="gps_min_fix_type" value="$(arg gps_min_fix_type)"/>
+    <param name="gps_min_satellites" value="$(arg gps_min_satellites)"/>
+    <param name="gps_max_hdop" value="$(arg gps_max_hdop)"/>
+    <param name="gps_settle_s" value="$(arg gps_settle_s)"/>
+    <param name="gps_anchor_tau_s" value="$(arg gps_anchor_tau_s)"/>
+    <param name="gps_anchor_max_snap_m" value="$(arg gps_anchor_max_snap_m)"/>
   </node>
 </launch>

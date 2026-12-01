@@ -111,7 +111,7 @@ class PoseEncoder:
         self.last_reason = reason
 
     def observe(self, stamp_ns, now_ns, position_enu, quaternion_xyzw,
-                covariance_enu_flu, reset_counter=0):
+                covariance_enu_flu, reset_counter=0, position_offset_ned=None):
         if self.last_now_ns is not None and now_ns < self.last_now_ns:
             self.highest_stamp_ns = None  # A new ROS clock epoch needs a new baseline.
             self.clear('ROS clock moved backwards')
@@ -126,6 +126,11 @@ class PoseEncoder:
         try:
             position_ned, (roll, pitch, yaw) = enu_flu_to_ned_frd(
                 position_enu, quaternion_xyzw)
+            if position_offset_ned is not None:
+                offset = np.asarray(position_offset_ned, dtype=float)
+                if offset.shape != (2,) or not np.isfinite(offset).all():
+                    raise ValueError('position offset must be a finite north/east 2-vector')
+                position_ned = position_ned + np.array([offset[0], offset[1], 0.])
             wire_cov = _wire_covariance(covariance_enu_flu, self.position_std_min)
             if not isinstance(reset_counter, int) or not 0 <= reset_counter <= 255:
                 raise ValueError('reset counter must be an integer in 0..255')

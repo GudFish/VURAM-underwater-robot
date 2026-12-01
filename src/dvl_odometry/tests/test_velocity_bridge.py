@@ -123,5 +123,8 @@ def test_launch_owns_only_driver_and_bridge_and_can_reuse_driver():
         assert config.params['/dvl_to_mavros_node/mavlink_topic'].value == '/mavlink/to'
         assert not any(node.package == 'mavros' for node in config.nodes)
         if not args:
-            assert config.params['/dvl_velocity_node/reset_on_start'].value is False
+            # Position forwarding anchors the EKF at the DVL DR origin, so the
+            # driver resets DR on start by default; pass reset_on_start:=false
+            # to reuse an existing device origin.
+            assert config.params['/dvl_velocity_node/reset_on_start'].value is True
             assert config.params['/dvl_velocity_node/velocity_rate'].value == 0.

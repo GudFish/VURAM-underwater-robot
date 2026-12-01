@@ -132,6 +132,42 @@ RViz RobotModel 红色）。因此 `send_position=true`（默认）时，节点�
 | `pose_topic` / `dr_valid_topic` | `/dvl/dead_reckoning` / `/dvl/dr_valid` | 位置输入与有效性标志 |
 | `position_std_min` / `pose_timeout` | `0.2` m / `0.5` s | 位置噪声下限与时间戳最大年龄 |
 
+### GPS 锚定：GPS 可用时自适应校正位置
+
+EKF3 每个源组的 `POSXY` 只能选一个位置源，不能同时融合 GPS 与 DVL 位置；
+`EK3_SRC_OPTIONS` 的 FuseAllVelocities 只对速度生效。因此 `POSXY=6` 时位置会
+随 DVL 航位推算缓慢漂离全球坐标。本入口在**主机侧**解决，不做 EKF 源切换：
+
+- GPS 定位按本地切平面换算到 NED（原点优先取飞控 `/mavros/global_position/gp_origin`，
+  未收到时用第一个健康定位点）；
+- 定位健康期间，用慢速一阶滤波跟踪偏置 `offset = GPS_ned − DVL_DR_ned`，
+  转发位置 = DVL_DR + offset，逐渐收敛到全球坐标且不注入 GPS 噪声；
+- **任何质量劣化立即冻结偏置**，下潜后从最后 GPS 校正点继续，只剩 DVL 自身漂移；
+- **DVL 复位**时把复位前的 DR 位置计入偏置，位置保持连续（配合 `reset_counter`）；
+- 偏置只会平滑收敛，不会跳变；首次锚定时小于 `gps_anchor_max_snap_m` 才直接吸附。
+
+质量判据（带迟滞）：`fix_type ≥ gps_min_fix_type`（默认 3）、
+`satellites ≥ gps_min_satellites`（默认 10）、`eph ≤ gps_max_hdop×100`
+（GDOP×100，默认 1.5），且连续健康 `gps_settle_s`（默认 3 s）后才开始跟踪；
+任一项不满足立即冻结。位置偏置只作用于水平轴，深度始终由飞控水压计约束。
+
+| launch 参数 | 默认 | 含义 |
+|---|---|---|
+| `gps_anchor` | `true` | false 时退回纯 DVL 位置转发 |
+| `gps_topic` / `gp_origin_topic` | `/mavros/gpsstatus/gps1/raw` / `/mavros/global_position/gp_origin` | GPS 质量/位置与局部原点 |
+| `gps_min_fix_type` / `gps_min_satellites` / `gps_max_hdop` | `3` / `10` / `1.5` | 质量门限（HDOP×100 比较） |
+| `gps_settle_s` / `gps_anchor_tau_s` | `3.0` / `10.0` | 采纳前的稳定时间与偏置收敛时间常数 |
+| `gps_anchor_max_snap_m` | `2.0` | 首次锚定允许直接吸附的最大偏置 |
+
+`/diagnostics` 的 `dvl/fcu_velocity` 新增 `gps_anchor`（`tracking GPS` / `frozen` /
+`settling` / `waiting…`）、`gps_offset_n`、`gps_offset_e`、`gps_anchor_updates`。
+本地实测（fix_type=4、28 星、HDOP 0.61）：锚定后 EKF 全局位置与原始 GPS
+偏差约 **0.3 m**，此前为纯 DR 位置。
+
+若希望 GPS 同时参与**速度**观测，可把 GPS 放入备用源组的速度源
+（如 `EK3_SRC2_VELXY=3`），`EK3_SRC_OPTIONS` bit0 会融合所有源组的速度；
+这与位置锚定互不冲突。位置仍只来自本入口的外导航。
+
 | launch 参数 | 默认 | 含义 |
 |---|---|---|
 | `start_driver` | `true` | false 时只启动转发节点，复用已有速度驱动 |

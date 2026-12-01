@@ -12,11 +12,13 @@ from collections import deque
 
 import numpy as np
 import rospy
+from geographic_msgs.msg import GeoPointStamped
 from geometry_msgs.msg import PoseWithCovarianceStamped, TwistWithCovarianceStamped
-from mavros_msgs.msg import Mavlink, State
+from mavros_msgs.msg import GPSRAW, Mavlink, State
 from std_msgs.msg import Bool
 
-from dvl_odometry.pose_bridge import PoseEncoder
+from dvl_odometry.gps_anchor import GpsAnchor
+from dvl_odometry.pose_bridge import PoseEncoder, enu_flu_to_ned_frd
 from dvl_odometry.ros_support import Diagnostics, positive_param
 from dvl_odometry.velocity_bridge import VelocityEncoder, mavlink_fields
 
@@ -40,6 +42,17 @@ class DvlToMavros:
             timeout=positive_param('pose_timeout', self.timeout),
             position_std_min=positive_param('position_std_min', .2))
             if self.send_position else None)
+        # Host-side GPS anchor: keeps the forwarded DVL position in the GPS
+        # frame while the fix is healthy and freezes the offset on degradation.
+        self.anchor = (GpsAnchor(
+            min_fix_type=int(rospy.get_param('~gps_min_fix_type', 3)),
+            min_satellites=int(rospy.get_param('~gps_min_satellites', 10)),
+            max_hdop=positive_param('gps_max_hdop', 1.5),
+            settle_s=positive_param('gps_settle_s', 3.),
+            tau_s=positive_param('gps_anchor_tau_s', 10.),
+            max_snap_m=positive_param('gps_anchor_max_snap_m', 2.))
+            if self.pose is not None and bool(rospy.get_param('~gps_anchor', True)) else None)
+        self.last_dr_ned = None
         self.flags = dict(mavros=False, connected=None, velocity_valid=None, resetting=None,
                           dr_valid=None)
         self.not_before_ns = 0
@@ -74,6 +87,13 @@ class DvlToMavros:
             self.subscribers.append(rospy.Subscriber(
                 self.pose_topic, PoseWithCovarianceStamped, self.observe_pose,
                 queue_size=1, tcp_nodelay=True))
+        if self.anchor is not None:
+            self.subscribers.append(rospy.Subscriber(
+                rospy.get_param('~gps_topic', '/mavros/gpsstatus/gps1/raw'),
+                GPSRAW, self.gps_fix, queue_size=1))
+            self.subscribers.append(rospy.Subscriber(
+                rospy.get_param('~gp_origin_topic', '/mavros/global_position/gp_origin'),
+                GeoPointStamped, self.gp_origin, queue_size=1))
         self.last_diagnostic_wall = -float('inf')
         self.timer = rospy.Timer(rospy.Duration(.1), self.tick)
         rospy.loginfo('DVL velocity -> %s: VISION_POSITION_DELTA, three axes; '
@@ -132,8 +152,12 @@ class DvlToMavros:
             return
         with self.lock:
             if key == 'resetting' and value and self.flags[key] is not True:
-                # A DR reset restarts the pose at the origin; tell the EKF.
+                # A DR reset restarts the pose at the origin; tell the EKF and
+                # carry the pre-reset DR position into the GPS anchor offset so
+                # the reported position stays continuous.
                 self.pose_reset_counter = (self.pose_reset_counter+1) % 256
+                if self.anchor is not None and self.last_dr_ned is not None:
+                    self.anchor.on_dvl_reset(self.last_dr_ned)
             self.flags[key] = bool(value)
             reason = self.gate_reason()
             if reason:
@@ -171,14 +195,25 @@ class DvlToMavros:
                 self.pose.clear('queued pose predates input failure')
                 return
             pose = message.pose.pose
+            position = [pose.position.x, pose.position.y, pose.position.z]
+            quaternion = [pose.orientation.x, pose.orientation.y,
+                          pose.orientation.z, pose.orientation.w]
+            offset = None
+            if self.anchor is not None:
+                try:
+                    dr_ned, _ = enu_flu_to_ned_frd(position, quaternion)
+                except ValueError:
+                    dr_ned = None
+                if dr_ned is not None:
+                    self.last_dr_ned = dr_ned
+                    self.anchor.update(dr_ned, time.monotonic())
+                    if self.anchor.anchored:
+                        offset = self.anchor.offset_ned
             previous = self.pose.highest_stamp_ns
             wire = self.pose.observe(
-                stamp, now,
-                [pose.position.x, pose.position.y, pose.position.z],
-                [pose.orientation.x, pose.orientation.y,
-                 pose.orientation.z, pose.orientation.w],
+                stamp, now, position, quaternion,
                 np.asarray(message.pose.covariance).reshape(6, 6),
-                self.pose_reset_counter)
+                self.pose_reset_counter, position_offset_ned=offset)
             if self.pose.highest_stamp_ns != previous and self.pose.last_stamp_ns == stamp:
                 self.last_pose_wall = time.monotonic()
                 self.pose_input_times.append(self.last_pose_wall)
@@ -229,6 +264,30 @@ class DvlToMavros:
             self.sent += 1
             self.last_sent_wall = time.monotonic()
             self.output_times.append(self.last_sent_wall)
+
+    def gps_fix(self, message):
+        if self.anchor is None or rospy.core.is_shutdown_requested():
+            return
+        with self.lock:
+            try:
+                # mavros_msgs/GPSRAW mirrors MAVLink units: degE7 and millimetres.
+                self.anchor.observe_fix(
+                    message.fix_type, message.satellites_visible, message.eph,
+                    message.lat*1e-7, message.lon*1e-7, message.alt*1e-3,
+                    time.monotonic())
+            except ValueError:
+                pass  # malformed fix; keep the current offset/freeze state
+
+    def gp_origin(self, message):
+        if self.anchor is None or rospy.core.is_shutdown_requested():
+            return
+        with self.lock:
+            try:
+                self.anchor.set_origin(message.position.latitude,
+                                       message.position.longitude,
+                                       message.position.altitude)
+            except ValueError:
+                pass
 
     @staticmethod
     def rate(times, now):
@@ -281,6 +340,12 @@ class DvlToMavros:
                               pose_input_hz=round(pose_hz, 2),
                               pose_output_hz=round(self.rate(self.pose_output_times, now), 2),
                               pose_reset_counter=self.pose_reset_counter)
+                if self.anchor is not None:
+                    fields.update(
+                        gps_anchor=self.anchor.state(now),
+                        gps_offset_n=round(float(self.anchor.offset_ned[0]), 2),
+                        gps_offset_e=round(float(self.anchor.offset_ned[1]), 2),
+                        gps_anchor_updates=self.anchor.updates)
             self.diagnostics.send(
                 0 if healthy else 1, text, **dict(self.flags, **fields),
                 sent=self.sent, rejected=self.rejected,
