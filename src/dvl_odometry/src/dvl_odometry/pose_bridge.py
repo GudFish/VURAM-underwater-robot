@@ -1,4 +1,4 @@
-"""World-frame pose adapter: DVL DR pose (ENU/FLU) -> VISION_POSITION_ESTIMATE (NED/FRD).
+"""DVL DR pose (local world / body FLU) -> VISION_POSITION_ESTIMATE (NED/FRD).
 
 The velocity bridge only feeds body-frame velocity deltas, which ArduPilot
 uses as velocity observations. External-nav *position* (EK3_SRC1_POSXY=6)
@@ -9,8 +9,9 @@ body-FRD-to-NED attitude in radians).
 
 Frame conversion (VISO_ORIENT=0 on the FC, so no extra sensor rotation):
 
-    p_ned = C @ p_enu,  C = ENU->NED permutation
-    R_ned_frd = C @ R_enu_flu @ diag(1, -1, -1)
+    T = C @ R_dr_to_enu,  C = ENU->NED permutation
+    p_ned = T @ p_dr
+    R_ned_frd = T @ R_dr_flu @ diag(1, -1, -1)
 
 Note that A50 dead reckoning has no depth sensor, so the z component is only
 as good as the integrated vertical velocity. Keep EK3_SRC1_POSZ on the
@@ -55,26 +56,30 @@ def matrix_to_euler_ned(matrix):
 
 def enu_flu_to_ned_frd(position_enu, quaternion_xyzw):
     """Pose in ENU/FLU -> (position NED, roll, pitch, yaw of body FRD in NED)."""
-    position_enu = np.asarray(position_enu, dtype=float)
-    if position_enu.shape != (3,) or not np.isfinite(position_enu).all():
+    return _pose_to_ned_frd(position_enu, quaternion_xyzw, C_ENU_TO_NED)
+
+
+def _pose_to_ned_frd(position, quaternion_xyzw, world_to_ned):
+    position = np.asarray(position, dtype=float)
+    if position.shape != (3,) or not np.isfinite(position).all():
         raise ValueError('position must be a finite 3-vector')
-    position_ned = C_ENU_TO_NED.dot(position_enu)
-    rotation = C_ENU_TO_NED.dot(quat_xyzw_to_matrix(quaternion_xyzw)).dot(R_FLU_TO_FRD)
+    position_ned = world_to_ned @ position
+    rotation = world_to_ned @ quat_xyzw_to_matrix(quaternion_xyzw) @ R_FLU_TO_FRD
     return position_ned, matrix_to_euler_ned(rotation)
 
 
-def _wire_covariance(covariance_enu_flu, position_std_min):
-    """6x6 ENU/FLU pose covariance -> 21-value NED/FRD upper triangle.
+def _wire_covariance(covariance, position_std_min, world_to_ned):
+    """6x6 pose covariance -> 21-value NED/FRD upper triangle.
 
     Position variances are rotated into NED; attitude variances are carried
     as their maximum because ArduPilot only reduces them to one scalar.
     """
-    pose_cov = np.asarray(covariance_enu_flu, dtype=float)
+    pose_cov = np.asarray(covariance, dtype=float)
     if pose_cov.shape != (6, 6) or not np.isfinite(pose_cov).all():
         raise ValueError('pose covariance must be a finite 6x6 matrix')
     if not np.allclose(pose_cov, pose_cov.T, atol=1e-10, rtol=1e-6):
         raise ValueError('pose covariance must be symmetric')
-    position = C_ENU_TO_NED.dot(pose_cov[:3, :3]).dot(C_ENU_TO_NED.T)
+    position = world_to_ned @ pose_cov[:3, :3] @ world_to_ned.T
     position = .5*(position+position.T)
     if np.linalg.eigvalsh(position)[0] < -1e-10:
         raise ValueError('pose covariance must be positive semidefinite')
@@ -111,7 +116,9 @@ class PoseEncoder:
         self.last_reason = reason
 
     def observe(self, stamp_ns, now_ns, position_enu, quaternion_xyzw,
-                covariance_enu_flu, reset_counter=0, position_offset_ned=None):
+                covariance_enu_flu, reset_counter=0, position_offset_ned=None,
+                *, dr_to_enu=None):
+        """Encode a pose; a callable offset receives the validated position in NED."""
         if self.last_now_ns is not None and now_ns < self.last_now_ns:
             self.highest_stamp_ns = None  # A new ROS clock epoch needs a new baseline.
             self.clear('ROS clock moved backwards')
@@ -124,16 +131,24 @@ class PoseEncoder:
             return None
         self.highest_stamp_ns = stamp_ns
         try:
-            position_ned, (roll, pitch, yaw) = enu_flu_to_ned_frd(
-                position_enu, quaternion_xyzw)
+            world_to_ned = C_ENU_TO_NED
+            if dr_to_enu is not None:
+                dr_to_enu = np.asarray(dr_to_enu, dtype=float)
+                if dr_to_enu.shape != (3, 3) or not np.isfinite(dr_to_enu).all():
+                    raise ValueError('DR-to-ENU rotation must be a finite 3x3 matrix')
+                world_to_ned = C_ENU_TO_NED @ dr_to_enu
+            position_ned, (roll, pitch, yaw) = _pose_to_ned_frd(
+                position_enu, quaternion_xyzw, world_to_ned)
+            wire_cov = _wire_covariance(covariance_enu_flu, self.position_std_min, world_to_ned)
+            if not isinstance(reset_counter, int) or not 0 <= reset_counter <= 255:
+                raise ValueError('reset counter must be an integer in 0..255')
+            if callable(position_offset_ned):
+                position_offset_ned = position_offset_ned(position_ned)
             if position_offset_ned is not None:
                 offset = np.asarray(position_offset_ned, dtype=float)
                 if offset.shape != (2,) or not np.isfinite(offset).all():
                     raise ValueError('position offset must be a finite north/east 2-vector')
                 position_ned = position_ned + np.array([offset[0], offset[1], 0.])
-            wire_cov = _wire_covariance(covariance_enu_flu, self.position_std_min)
-            if not isinstance(reset_counter, int) or not 0 <= reset_counter <= 255:
-                raise ValueError('reset counter must be an integer in 0..255')
             message = self.mav.vision_position_estimate_encode(
                 stamp_ns//1000, float(position_ned[0]), float(position_ned[1]),
                 float(position_ned[2]), roll, pitch, yaw, wire_cov, reset_counter)

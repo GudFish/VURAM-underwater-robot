@@ -10,9 +10,9 @@ ORIGIN = (31.0, 121.0, 0.)
 
 
 def fix(anchor, now, latitude=ORIGIN[0], longitude=ORIGIN[1],
-        fix_type=4, satellites=15, eph=80, altitude=0.):
+        fix_type=4, satellites=15, eph=80, altitude=0., age_s=0.):
     return anchor.observe_fix(fix_type, satellites, eph, latitude, longitude,
-                              altitude, now)
+                              altitude, now, age_s=age_s)
 
 
 def test_local_ned_conversion():
@@ -30,6 +30,7 @@ def test_quality_gate_rejects_bad_fix():
     assert not fix(anchor, 0., eph=200)        # HDOP 2.0 > 1.5
     assert not fix(anchor, 0., satellites=6)   # too few satellites
     assert not fix(anchor, 0., eph=0)          # unknown HDOP
+    assert not fix(anchor, 0., satellites=255)  # unknown satellite count
     assert anchor.fix is None
 
 
@@ -38,6 +39,8 @@ def test_settle_before_anchor():
     assert fix(anchor, 0.)
     assert not anchor.update(np.zeros(2), 1.)
     assert not anchor.anchored
+    assert fix(anchor, 1.5)
+    assert fix(anchor, 2.9)
     assert anchor.update(np.zeros(2), 3.)
     assert anchor.anchored
 
@@ -58,7 +61,9 @@ def test_large_offset_converges_without_jump():
     anchor.update(np.array([10., 0.]), .6)
     assert anchor.anchored
     assert np.allclose(anchor.offset_ned, 0.)        # no jump
-    anchor.update(np.array([10., 0.]), 10.6)         # dt = tau
+    for second in range(1, 11):
+        assert fix(anchor, .6+second)
+        assert anchor.update(np.array([10., 0.]), .6+second)
     assert anchor.offset_ned[0] == pytest.approx(-10.*(1.-math.exp(-1.)), rel=1e-6)
 
 
@@ -74,16 +79,47 @@ def test_bad_fix_freezes_offset():
     assert anchor.state(.8) == 'frozen'
 
 
-def test_recovers_after_fix_returns():
-    anchor = GpsAnchor(settle_s=1.)
+@pytest.mark.parametrize('bad_fix_reported', [False, True])
+def test_recovers_without_applying_elapsed_time_since_loss(bad_fix_reported):
+    anchor = GpsAnchor(settle_s=1., fix_timeout_s=1.)
     fix(anchor, 0.)
+    fix(anchor, .6)
     fix(anchor, 1.1)
-    anchor.update(np.zeros(2), 1.1)
-    fix(anchor, 2., fix_type=1)
-    assert not anchor.update(np.zeros(2), 2.1)
-    fix(anchor, 3.)
-    assert not anchor.update(np.zeros(2), 3.5)       # settling again
-    assert anchor.update(np.zeros(2), 4.)
+    assert anchor.update(np.zeros(2), 1.1)
+    if bad_fix_reported:
+        fix(anchor, 1.2, fix_type=1)
+    assert anchor.state(50.) == 'frozen'
+    # GPS may recover before the next DVL sample or diagnostics tick.
+    assert fix(anchor, 60.)
+    assert fix(anchor, 60.6)
+    assert not anchor.update([10., 0.], 60.6)
+    assert not anchor.update([10., 0.], 61.)  # new filter baseline
+    assert np.allclose(anchor.offset_ned, 0.)
+    assert anchor.update([10., 0.], 61.2)
+    assert anchor.offset_ned[0] == pytest.approx(-10.*(1.-math.exp(-.2/10.)))
+
+
+def test_gps_silence_freezes_during_dvl_motion():
+    anchor = GpsAnchor(settle_s=.5, fix_timeout_s=1.)
+    fix(anchor, 0.)
+    fix(anchor, .5)
+    assert anchor.update([1., 0.], .5)
+    before = anchor.offset_ned.copy()
+    assert not anchor.update([5., 0.], 1.6)
+    assert anchor.state(1.6) == 'frozen'
+    np.testing.assert_array_equal(anchor.offset_ned, before)
+
+
+def test_old_measurement_stamp_cannot_refresh_fix_age():
+    anchor = GpsAnchor(settle_s=.5, fix_timeout_s=1.)
+    fix(anchor, 0.)
+    fix(anchor, .5)
+    assert anchor.update([1., 0.], .5)
+    assert fix(anchor, 1.4, age_s=.9)  # same fix from t=.5
+    assert anchor.state(1.6) == 'frozen'
+    assert not fix(anchor, 1.6, age_s=1.1)
+    assert not anchor.update([5., 0.], 1.6)
+    np.testing.assert_array_equal(anchor.offset_ned, [-1., 0.])
 
 
 def test_reset_carries_last_dr():

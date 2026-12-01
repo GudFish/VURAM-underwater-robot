@@ -83,6 +83,38 @@ def test_encoder_applies_ned_offset():
     assert (message.x, message.y, message.z) == pytest.approx((12., -2., 0.), abs=1e-6)
 
 
+def test_encoder_aligns_dr_before_applying_gps_offset():
+    encoder = PoseEncoder(position_std_min=.1)
+    dr_to_enu = np.array([[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]])
+
+    def gps_offset(position_ned):
+        np.testing.assert_allclose(position_ned, [2., -1., .4])
+        return [10., -3.]
+
+    wire = encoder.observe(int(5e9), int(5e9)+10**7, [2., 1., -.4],
+                           [0., 0., 0., 1.], COV, position_offset_ned=gps_offset,
+                           dr_to_enu=dr_to_enu)
+    message = decode(wire)
+    assert (message.x, message.y, message.z) == pytest.approx((12., -4., .4))
+    assert message.yaw == pytest.approx(0.)
+    assert message.covariance[0] == pytest.approx(.04)
+    assert message.covariance[6] == pytest.approx(.09)
+    assert message.covariance[11] == pytest.approx(.25)
+
+
+def test_rejected_pose_does_not_update_gps_offset():
+    encoder = PoseEncoder()
+    stamp = int(5e9)
+
+    def unexpected_offset(_position_ned):
+        pytest.fail('a rejected pose updated the GPS offset')
+
+    assert not encoder.observe(stamp, stamp, [0.]*3, [0., 0., 0., 1.], -COV,
+                               position_offset_ned=unexpected_offset)
+    assert not encoder.observe(stamp, stamp, [0.]*3, [0., 0., 0., 1.], COV,
+                               position_offset_ned=unexpected_offset)
+
+
 def test_encoder_rejects_stale_duplicate_and_bad_input():
     assert PoseEncoder(timeout=.5).observe(int(1e9), int(3e9), [0.]*3,
                                            [0., 0., 0., 1.], COV) is None

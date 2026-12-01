@@ -497,7 +497,8 @@ class VelocityRig(Rig):
                        '_ip:=127.0.0.1', '_port:=%d' % self.port, '_reset_on_start:=false'])
         self.start('velocity_bridge', ['roslaunch', 'dvl_odometry', 'dvl_to_mavros.launch',
                    'ip:=127.0.0.1', 'port:=%d' % self.port,
-                   'start_driver:='+str(not reuse_driver).lower()])
+                   'start_driver:='+str(not reuse_driver).lower(),
+                   'send_position:=false', 'reset_on_start:=false'])
         wait_for(lambda: len(self.messages) >= 5, timeout=15.)
 
     def close(self):
@@ -520,10 +521,88 @@ def velocity_rig_factory(ros):
         rig.close()
 
 
-def velocity_packet(message):
+def decode_packet(message):
     from mavros.mavlink import convert_to_bytes
     from pymavlink.dialects.v20 import ardupilotmega
     return ardupilotmega.MAVLink(None).parse_char(bytes(convert_to_bytes(message)))
+
+
+def test_pose_bridge_realigns_dr_axes_after_reset(ros):
+    from diagnostic_msgs.msg import DiagnosticArray
+    from geometry_msgs.msg import PoseWithCovarianceStamped
+    from mavros_msgs.msg import Mavlink, State
+    from sensor_msgs.msg import Imu
+    from std_msgs.msg import Bool
+
+    rig = Rig.__new__(Rig)
+    rig.rospy, rig.env, rig.directory = ros
+    rig.messages, rig.diagnostics, rig.processes, rig.logs = [], [], [], []
+    rig.subscribers = [
+        rig.rospy.Subscriber('/mavlink/to', Mavlink, rig.messages.append, queue_size=10),
+        rig.rospy.Subscriber('/diagnostics', DiagnosticArray, rig.diagnostics.append, queue_size=10)]
+    attitude = rig.rospy.Publisher('/mavros/imu/data', Imu, queue_size=1)
+    pose = rig.rospy.Publisher('/dvl/dead_reckoning', PoseWithCovarianceStamped, queue_size=1)
+    state = rig.rospy.Publisher('/mavros/state', State, queue_size=1, latch=True)
+    flags = {name: rig.rospy.Publisher('/dvl/'+name, Bool, queue_size=1, latch=True)
+             for name in ('connected', 'dr_valid', 'resetting')}
+    publishers = [attitude, pose, state, *flags.values()]
+
+    def sample(enu_yaw=None):
+        stamp = rig.rospy.Time.now()
+        if enu_yaw is not None:
+            message = Imu()
+            message.header.stamp = stamp
+            message.orientation.z = np.sin(enu_yaw/2.)
+            message.orientation.w = np.cos(enu_yaw/2.)
+            attitude.publish(message)
+            time.sleep(.05)
+        message = PoseWithCovarianceStamped()
+        message.header.stamp = stamp
+        message.pose.pose.orientation.w = 1.
+        message.pose.pose.position.x = 2.
+        message.pose.covariance = (np.eye(6)*.01).ravel().tolist()
+        pose.publish(message)
+
+    def resetting(expected):
+        statuses = rig.statuses('dvl/fcu_velocity')
+        return statuses and any(pair.key == 'resetting' and pair.value == str(expected)
+                                for pair in statuses[-1].values)
+
+    try:
+        state.publish(State(connected=True))
+        flags['connected'].publish(True)
+        flags['dr_valid'].publish(True)
+        flags['resetting'].publish(False)
+        rig.start('pose_bridge', ['roslaunch', 'dvl_odometry', 'dvl_to_mavros.launch',
+                                 'start_driver:=false', 'gps_anchor:=false'])
+        wait_for(lambda: all(publisher.get_num_connections() for publisher in publishers))
+        wait_for(lambda: resetting(False))
+        sample()
+        time.sleep(.15)
+        assert not rig.messages
+
+        sample(np.pi/2.)  # FC faces north in ENU, while native DR faces local +X.
+        wait_for(lambda: len(rig.messages) == 1)
+        first = decode_packet(rig.messages[-1])
+        assert first.get_msgId() == 102
+        assert (first.x, first.y) == pytest.approx((2., 0.), abs=1e-6)
+        sample(0.)  # The initial frame must stay fixed within the DR epoch.
+        wait_for(lambda: len(rig.messages) == 2)
+        assert decode_packet(rig.messages[-1]).x == pytest.approx(2.)
+
+        flags['resetting'].publish(True)
+        wait_for(lambda: resetting(True))
+        flags['resetting'].publish(False)
+        wait_for(lambda: resetting(False))
+        sample(0.)  # FC now faces east and the new DR frame is reset to +X.
+        wait_for(lambda: len(rig.messages) == 3)
+        after = decode_packet(rig.messages[-1])
+        assert (after.x, after.y) == pytest.approx((0., 2.), abs=1e-6)
+        assert after.reset_counter == (first.reset_counter+1) % 256
+    finally:
+        for publisher in publishers:
+            publisher.unregister()
+        rig.close()
 
 
 @pytest.mark.parametrize('reuse_driver', [False, True])
@@ -532,7 +611,7 @@ def test_velocity_bridge_driver_ownership_and_no_pose_yaw(velocity_rig_factory, 
     assert rig.reset_flags and not any(flag.data for flag in rig.reset_flags)
     assert not any(message.msgid != 11011 for message in rig.messages)
     for envelope in rig.messages[-4:]:
-        message = velocity_packet(envelope)
+        message = decode_packet(envelope)
         assert message.angle_delta == [0., 0., 0.]
         np.testing.assert_allclose(np.array(message.position_delta)/(message.time_delta_usec*1e-6),
                                    [.3, 0., 0.], atol=1e-5)
@@ -543,7 +622,7 @@ def test_velocity_bridge_driver_ownership_and_no_pose_yaw(velocity_rig_factory, 
     time.sleep(.5)
     assert len(rig.messages) == count  # No zero velocity / stale repetition during lost lock.
     wait_for(lambda: len(rig.messages) >= count+3)
-    assert max(velocity_packet(m).time_delta_usec for m in rig.messages[count:]) < 1000000
+    assert max(decode_packet(m).time_delta_usec for m in rig.messages[count:]) < 1000000
     rig.fcu_connected = False
     time.sleep(.25)
     count = len(rig.messages)
@@ -558,7 +637,7 @@ def test_velocity_bridge_driver_ownership_and_no_pose_yaw(velocity_rig_factory, 
         wait_for(lambda: not rig.reset_flags[-1].data)
         count = len(rig.messages)
         wait_for(lambda: len(rig.messages) >= count+3)
-        assert all(velocity_packet(m).time_delta_usec < 1000000 for m in rig.messages[count:])
+        assert all(decode_packet(m).time_delta_usec < 1000000 for m in rig.messages[count:])
         rig.fault('sim_dropout')
         time.sleep(.2)
         count = len(rig.messages)
@@ -631,7 +710,7 @@ def test_velocity_bridge_rejects_bad_timestamps_frames_and_queued_reset_samples(
         assert len(rig.messages) == count
         sample()
         wait_for(lambda: len(rig.messages) == count+1)
-        assert velocity_packet(rig.messages[-1]).time_delta_usec < 200000
+        assert decode_packet(rig.messages[-1]).time_delta_usec < 200000
     finally:
         for publisher in publishers:
             publisher.unregister()
@@ -644,7 +723,7 @@ def test_velocity_bridge_two_hz_is_not_resampled_and_silence_stays_silent(veloci
     assert 1.7 < measured_rate(rig.messages) < 2.3
     stamps = [message.header.stamp.to_nsec() for message in rig.messages]
     assert len(stamps) == len(set(stamps))
-    assert all(400000 < velocity_packet(m).time_delta_usec < 700000 for m in rig.messages)
+    assert all(400000 < decode_packet(m).time_delta_usec < 700000 for m in rig.messages)
     wait_for(lambda: any('below' in s.message for s in rig.statuses('dvl/fcu_velocity')))
     rig.fault('sim_pause_velocity', 2.5)
     time.sleep(.3)
@@ -652,7 +731,7 @@ def test_velocity_bridge_two_hz_is_not_resampled_and_silence_stays_silent(veloci
     time.sleep(1.3)
     assert len(rig.messages) == count
     wait_for(lambda: len(rig.messages) >= count+2)
-    assert all(velocity_packet(m).time_delta_usec < 1000000 for m in rig.messages[count:])
+    assert all(decode_packet(m).time_delta_usec < 1000000 for m in rig.messages[count:])
 
 
 @pytest.fixture

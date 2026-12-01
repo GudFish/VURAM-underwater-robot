@@ -75,9 +75,8 @@ roslaunch dvl_odometry dvl_to_mavros.launch ip:=192.168.1.95
 roslaunch dvl_odometry dvl_to_mavros.launch start_driver:=false
 ```
 
-该 launch 不启动第二个 MAVROS，不启动压力桥、压力标定或 ROS 里程计，
-不会写飞控参数、解锁或切换飞行模式。在此入口中默认 `reset_on_start=false`、
-`velocity_rate=0`，无需 reset DVL 原生 odom 即可使用速度。
+该 launch 复用 MAVROS 连接，默认 `reset_on_start=true`、`velocity_rate=0`。
+只使用速度时可设置 `send_position:=false reset_on_start:=false`，保留现有 DVL 原点。
 自定义 MAVROS 命名空间时，按实际 ROS 图设置 `state_topic` 和 `mavlink_topic`；
 MAVROS 默认原始发送入口是 **`/mavlink/to`**，不是速度控制 setpoint 话题。
 无需启用 APM 默认禁用的 `vision_speed_estimate` 插件。
@@ -116,21 +115,23 @@ ROS `/dvl/velocity` 已是 FLU，转发时执行 `(vx, vy, vz) → (vx, -vy, -vz
 RViz RobotModel 红色）。因此 `send_position=true`（默认）时，节点还把
 `/dvl/dead_reckoning`（A50 原生航位推算位姿）转成 `VISION_POSITION_ESTIMATE`（ID **102**）：
 
-- 位置 ENU→NED：`(x,y,z)_ned = (y,x,-z)_enu`
-- 姿态：ENU/FLU 四元数 → `R_ned_frd = C·R·diag(1,-1,-1)` → roll/pitch/yaw（rad）
-- 协方差：位置 3×3 旋转到 NED 后取对角（下限 `position_std_min`），姿态块取最大值
-- 门控：MAVROS 已连接、DVL 已连接、`/dvl/dr_valid=true`、非复位中；不要求速度有效
+- A50 的 DR 坐标轴随设备启动或复位时的车体姿态确定。首次发送及检测到复位后，节点匹配 `/mavros/imu/data` 和 DR 的姿态，计算 `R_dr→enu = R_body→enu · R_body→drᵀ`，在同一 DR 周期内固定使用这个旋转。
+- DR 位置、姿态和位置协方差先按该旋转对齐 ENU，再转成 NED/FRD。位置协方差只发送对角线，标准差下限为 `position_std_min`。
+- 启动时确认飞控罗盘航向和磁偏角正确，且 DVL 安装方向已对齐车体。节点等待新鲜的飞控姿态后发送位置观测，速度按自己的有效性门控发送。
+- 位置发送要求 MAVROS 和 DVL 已连接、`/dvl/dr_valid=true`、DVL 复位已结束。
 - DVL 重置时 `reset_counter` 递增，提示 EKF 位置源已重置
 
 **深度注意**：A50 没有压力传感器，DR 的 z 只是垂向速度积分，不可靠。
 保持 `EK3_SRC1_POSZ=1`（飞控水压计/Baro）约束深度；不要把 POSZ 设为 6。
-位置原点 = DVL 最近一次 reset 的位置；`reset_on_start:=true` 可让每次启动从原点开始。
+原生 DR 的 `(0,0,0)` 是 DVL 最近一次复位的位置。GPS 锚定会把水平位置平移到 GPS 投影所用的原点。
 
 | launch 参数 | 默认 | 含义 |
 |---|---|---|
 | `send_position` | `true` | false 时只转发速度（旧行为） |
 | `pose_topic` / `dr_valid_topic` | `/dvl/dead_reckoning` / `/dvl/dr_valid` | 位置输入与有效性标志 |
 | `position_std_min` / `pose_timeout` | `0.2` m / `0.5` s | 位置噪声下限与时间戳最大年龄 |
+| `align_dr_frame` | `true` | 对齐原生 DR 坐标轴。只有输入位姿已在真北对齐的 ENU 中时才设为 `false` |
+| `attitude_topic` / `attitude_timeout` | `/mavros/imu/data` / `0.3` s | 飞控姿态输入，以及姿态的新鲜度和与 DR 的时间差上限 |
 
 ### GPS 锚定：GPS 可用时自适应校正位置
 
@@ -138,18 +139,15 @@ EKF3 每个源组的 `POSXY` 只能选一个位置源，不能同时融合 GPS �
 `EK3_SRC_OPTIONS` 的 FuseAllVelocities 只对速度生效。因此 `POSXY=6` 时位置会
 随 DVL 航位推算缓慢漂离全球坐标。本入口在**主机侧**解决，不做 EKF 源切换：
 
-- GPS 定位按本地切平面换算到 NED（原点优先取飞控 `/mavros/global_position/gp_origin`，
-  未收到时用第一个健康定位点）；
-- 定位健康期间，用慢速一阶滤波跟踪偏置 `offset = GPS_ned − DVL_DR_ned`，
-  转发位置 = DVL_DR + offset，逐渐收敛到全球坐标且不注入 GPS 噪声；
-- **任何质量劣化立即冻结偏置**，下潜后从最后 GPS 校正点继续，只剩 DVL 自身漂移；
-- **DVL 复位**时把复位前的 DR 位置计入偏置，位置保持连续（配合 `reset_counter`）；
-- 偏置只会平滑收敛，不会跳变；首次锚定时小于 `gps_anchor_max_snap_m` 才直接吸附。
+- GPS 报文直接给出经纬度。换算成本地北东米数时优先用飞控的 `/mavros/global_position/gp_origin`。如果该话题尚无数据，主机把首个通过门限的 GPS 点当作临时 `(N=0,E=0)`。要与飞控的全局坐标一致，仍需确认飞控原点。可用 `rostopic echo -n 1 /mavros/global_position/gp_origin` 查看。
+- 定位健康期间，用一阶滤波跟踪 `偏置 = GPS 的北东位置 − 对齐后的 DVL DR 北东位置`，转发 `DVL DR + 偏置`。首次锚定时，偏置长度在 `gps_anchor_max_snap_m` 以内可以直接应用。
+- 收到不合格定位、定位时间戳过旧或 GPS 断流超时，立即冻结偏置。恢复时重新等待稳定期，第一帧只建立滤波时间基准，后续才逐帧校正。
+- 锚定后的 **DVL 复位**会把上一帧已对齐的 DR 水平位移计入偏置，并递增 `reset_counter`。
 
 质量判据（带迟滞）：`fix_type ≥ gps_min_fix_type`（默认 3）、
-`satellites ≥ gps_min_satellites`（默认 10）、`eph ≤ gps_max_hdop×100`
-（GDOP×100，默认 1.5），且连续健康 `gps_settle_s`（默认 3 s）后才开始跟踪；
-任一项不满足立即冻结。位置偏置只作用于水平轴，深度始终由飞控水压计约束。
+`satellites ≥ gps_min_satellites`（默认 10）、`0 < eph ≤ gps_max_hdop×100`
+（HDOP×100，默认 1.5），且持续收到新鲜定位 `gps_settle_s`（默认 3 s）后才开始跟踪。
+位置偏置只作用于水平轴，深度由飞控水压计约束。
 
 | launch 参数 | 默认 | 含义 |
 |---|---|---|
@@ -157,10 +155,11 @@ EKF3 每个源组的 `POSXY` 只能选一个位置源，不能同时融合 GPS �
 | `gps_topic` / `gp_origin_topic` | `/mavros/gpsstatus/gps1/raw` / `/mavros/global_position/gp_origin` | GPS 质量/位置与局部原点 |
 | `gps_min_fix_type` / `gps_min_satellites` / `gps_max_hdop` | `3` / `10` / `1.5` | 质量门限（HDOP×100 比较） |
 | `gps_settle_s` / `gps_anchor_tau_s` | `3.0` / `10.0` | 采纳前的稳定时间与偏置收敛时间常数 |
+| `gps_fix_timeout_s` | `2.0` | 新鲜 GPS 定位的最大年龄和断流超时，秒 |
 | `gps_anchor_max_snap_m` | `2.0` | 首次锚定允许直接吸附的最大偏置 |
 
-`/diagnostics` 的 `dvl/fcu_velocity` 新增 `gps_anchor`（`tracking GPS` / `frozen` /
-`settling` / `waiting…`）、`gps_offset_n`、`gps_offset_e`、`gps_anchor_updates`。
+`/diagnostics` 的 `dvl/fcu_velocity` 提供 `dr_frame_aligned`、`gps_anchor`（`tracking GPS` /
+`frozen` / `settling` / `waiting…`）、`gps_offset_n`、`gps_offset_e` 和 `gps_anchor_updates`。
 本地实测（fix_type=4、28 星、HDOP 0.61）：锚定后 EKF 全局位置与原始 GPS
 偏差约 **0.3 m**，此前为纯 DR 位置。
 
@@ -180,7 +179,7 @@ EKF3 每个源组的 `POSXY` 只能选一个位置源，不能同时融合 GPS �
 | `max_interval` | `1.0` | 最大量测间隔，秒；超时后重新建立基准，也用作此入口驱动的速度超时 |
 | `min_input_rate` | `5.0` | 实际速度低于该 Hz 时报告 WARN，不补样 |
 | `velocity_std_min` / `velocity_std_max` | `0.1` / `0.9` | m/s，必须与 EK3_VIS_VERR_MIN/MAX 一致 |
-| `reset_on_start` / `velocity_rate` | `false` / `0` | 此入口不自动 reset；原生有效速度逐条发布 |
+| `reset_on_start` / `velocity_rate` | `true` / `0` | 驱动启动时复位 DR，原生有效速度逐条发布 |
 | `reconnect_min_delay` / `reconnect_max_delay` | `1` / `30` | 驱动重连退避，秒 |
 
 `/diagnostics` 的 `dvl/fcu_velocity` 显示连接门控、实际输入/输出 Hz、延迟、间隔、

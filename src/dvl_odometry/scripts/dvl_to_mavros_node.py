@@ -15,10 +15,11 @@ import rospy
 from geographic_msgs.msg import GeoPointStamped
 from geometry_msgs.msg import PoseWithCovarianceStamped, TwistWithCovarianceStamped
 from mavros_msgs.msg import GPSRAW, Mavlink, State
+from sensor_msgs.msg import Imu
 from std_msgs.msg import Bool
 
 from dvl_odometry.gps_anchor import GpsAnchor
-from dvl_odometry.pose_bridge import PoseEncoder, enu_flu_to_ned_frd
+from dvl_odometry.pose_bridge import PoseEncoder, quat_xyzw_to_matrix
 from dvl_odometry.ros_support import Diagnostics, positive_param
 from dvl_odometry.velocity_bridge import VelocityEncoder, mavlink_fields
 
@@ -42,15 +43,19 @@ class DvlToMavros:
             timeout=positive_param('pose_timeout', self.timeout),
             position_std_min=positive_param('position_std_min', .2))
             if self.send_position else None)
+        self.align_dr_frame = self.pose is not None and bool(rospy.get_param('~align_dr_frame', True))
+        self.dr_to_enu = None
+        self.fcu_attitude = None
         # Host-side GPS anchor: keeps the forwarded DVL position in the GPS
-        # frame while the fix is healthy and freezes the offset on degradation.
+        # frame while the fix is healthy and freezes the offset on loss.
         self.anchor = (GpsAnchor(
             min_fix_type=int(rospy.get_param('~gps_min_fix_type', 3)),
             min_satellites=int(rospy.get_param('~gps_min_satellites', 10)),
             max_hdop=positive_param('gps_max_hdop', 1.5),
             settle_s=positive_param('gps_settle_s', 3.),
             tau_s=positive_param('gps_anchor_tau_s', 10.),
-            max_snap_m=positive_param('gps_anchor_max_snap_m', 2.))
+            max_snap_m=positive_param('gps_anchor_max_snap_m', 2.),
+            fix_timeout_s=positive_param('gps_fix_timeout_s', 2.))
             if self.pose is not None and bool(rospy.get_param('~gps_anchor', True)) else None)
         self.last_dr_ned = None
         self.flags = dict(mavros=False, connected=None, velocity_valid=None, resetting=None,
@@ -87,6 +92,11 @@ class DvlToMavros:
             self.subscribers.append(rospy.Subscriber(
                 self.pose_topic, PoseWithCovarianceStamped, self.observe_pose,
                 queue_size=1, tcp_nodelay=True))
+        if self.align_dr_frame:
+            self.attitude_timeout_ns = round(positive_param('attitude_timeout', .3)*1e9)
+            self.subscribers.append(rospy.Subscriber(
+                rospy.get_param('~attitude_topic', '/mavros/imu/data'),
+                Imu, self.observe_attitude, queue_size=1, tcp_nodelay=True))
         if self.anchor is not None:
             self.subscribers.append(rospy.Subscriber(
                 rospy.get_param('~gps_topic', '/mavros/gpsstatus/gps1/raw'),
@@ -140,6 +150,9 @@ class DvlToMavros:
                 self.pose.highest_stamp_ns = None
                 self.pose.last_now_ns = None
                 self.pose.clear('ROS clock moved backwards')
+            self.fcu_attitude = None
+            if self.anchor is not None:
+                self.anchor.invalidate_fix()
             self.input_times.clear()
             self.output_times.clear()
             self.pose_input_times.clear()
@@ -151,6 +164,10 @@ class DvlToMavros:
         if rospy.core.is_shutdown_requested():
             return
         with self.lock:
+            if key == 'mavros' and not value:
+                self.fcu_attitude = None
+                if self.anchor is not None:
+                    self.anchor.invalidate_fix()
             if key == 'resetting' and value and self.flags[key] is not True:
                 # A DR reset restarts the pose at the origin; tell the EKF and
                 # carry the pre-reset DR position into the GPS anchor offset so
@@ -158,6 +175,9 @@ class DvlToMavros:
                 self.pose_reset_counter = (self.pose_reset_counter+1) % 256
                 if self.anchor is not None and self.last_dr_ned is not None:
                     self.anchor.on_dvl_reset(self.last_dr_ned)
+                self.last_dr_ned = None
+                self.dr_to_enu = None
+                self.fcu_attitude = None
             self.flags[key] = bool(value)
             reason = self.gate_reason()
             if reason:
@@ -180,6 +200,29 @@ class DvlToMavros:
                     self.pose.clear(reason)
                     self.pose_not_before_ns = self.clock()
 
+    def observe_attitude(self, message):
+        if rospy.core.is_shutdown_requested():
+            return
+        with self.lock:
+            if self.dr_to_enu is not None or not self.flags['mavros']:
+                return
+            stamp = message.header.stamp.to_nsec()
+            if stamp <= 0 or message.orientation_covariance[0] < 0:
+                return
+            if self.fcu_attitude is not None and stamp <= self.fcu_attitude[0]:
+                return
+            q = message.orientation
+            try:
+                body_to_enu = quat_xyzw_to_matrix([q.x, q.y, q.z, q.w])
+            except ValueError:
+                return
+            self.fcu_attitude = stamp, body_to_enu
+
+    def gps_position_offset(self, dr_ned):
+        self.last_dr_ned = dr_ned
+        self.anchor.update(dr_ned, time.monotonic())
+        return self.anchor.offset_ned
+
     def observe_pose(self, message):
         if rospy.core.is_shutdown_requested() or self.pose is None:
             return
@@ -198,29 +241,37 @@ class DvlToMavros:
             position = [pose.position.x, pose.position.y, pose.position.z]
             quaternion = [pose.orientation.x, pose.orientation.y,
                           pose.orientation.z, pose.orientation.w]
-            offset = None
-            if self.anchor is not None:
+            dr_to_enu = self.dr_to_enu
+            if self.align_dr_frame and dr_to_enu is None:
+                if self.fcu_attitude is None:
+                    self.pose.clear('waiting for FC attitude to align DVL DR frame')
+                    return
+                attitude_stamp, body_to_enu = self.fcu_attitude
+                if max(abs(now-attitude_stamp), abs(stamp-attitude_stamp)) > self.attitude_timeout_ns:
+                    self.pose.clear('waiting for fresh FC attitude near DVL pose timestamp')
+                    return
                 try:
-                    dr_ned, _ = enu_flu_to_ned_frd(position, quaternion)
+                    body_to_dr = quat_xyzw_to_matrix(quaternion)
                 except ValueError:
-                    dr_ned = None
-                if dr_ned is not None:
-                    self.last_dr_ned = dr_ned
-                    self.anchor.update(dr_ned, time.monotonic())
-                    if self.anchor.anchored:
-                        offset = self.anchor.offset_ned
-            previous = self.pose.highest_stamp_ns
+                    self.pose_rejected += 1
+                    self.pose.clear('invalid DVL quaternion')
+                    return
+                # Both poses describe the same body. The resulting world-frame
+                # transform stays fixed until DR is reset.
+                dr_to_enu = body_to_enu @ body_to_dr.T
             wire = self.pose.observe(
                 stamp, now, position, quaternion,
                 np.asarray(message.pose.covariance).reshape(6, 6),
-                self.pose_reset_counter, position_offset_ned=offset)
-            if self.pose.highest_stamp_ns != previous and self.pose.last_stamp_ns == stamp:
-                self.last_pose_wall = time.monotonic()
-                self.pose_input_times.append(self.last_pose_wall)
+                self.pose_reset_counter,
+                position_offset_ned=self.gps_position_offset if self.anchor is not None else None,
+                dr_to_enu=dr_to_enu)
             if wire is None:
                 if self.pose.last_reason != 'duplicate or out-of-order pose':
                     self.pose_rejected += 1
                 return
+            self.dr_to_enu = dr_to_enu
+            self.last_pose_wall = time.monotonic()
+            self.pose_input_times.append(self.last_pose_wall)
             output = Mavlink(**mavlink_fields(wire))
             output.header = message.header
             self.publisher.publish(output)
@@ -269,14 +320,15 @@ class DvlToMavros:
         if self.anchor is None or rospy.core.is_shutdown_requested():
             return
         with self.lock:
-            try:
-                # mavros_msgs/GPSRAW mirrors MAVLink units: degE7 and millimetres.
-                self.anchor.observe_fix(
-                    message.fix_type, message.satellites_visible, message.eph,
-                    message.lat*1e-7, message.lon*1e-7, message.alt*1e-3,
-                    time.monotonic())
-            except ValueError:
-                pass  # malformed fix; keep the current offset/freeze state
+            if not self.flags['mavros']:
+                return
+            stamp = message.header.stamp.to_nsec()
+            age = (self.clock()-stamp)*1e-9 if stamp else 0.
+            # mavros_msgs/GPSRAW mirrors MAVLink units: degE7 and millimetres.
+            self.anchor.observe_fix(
+                message.fix_type, message.satellites_visible, message.eph,
+                message.lat*1e-7, message.lon*1e-7, message.alt*1e-3,
+                time.monotonic(), age_s=age)
 
     def gp_origin(self, message):
         if self.anchor is None or rospy.core.is_shutdown_requested():
@@ -334,12 +386,13 @@ class DvlToMavros:
                 if pose_reason:
                     text += '; pose: '+pose_reason
                 elif not pose_fresh:
-                    text += '; pose: stale or never sent'
+                    text += '; pose: '+self.pose.last_reason
                 healthy = healthy and pose_fresh and self.pose.last_reason.startswith('forwarding')
                 fields = dict(pose_sent=self.pose_sent, pose_rejected=self.pose_rejected,
                               pose_input_hz=round(pose_hz, 2),
                               pose_output_hz=round(self.rate(self.pose_output_times, now), 2),
-                              pose_reset_counter=self.pose_reset_counter)
+                              pose_reset_counter=self.pose_reset_counter,
+                              dr_frame_aligned=not self.align_dr_frame or self.dr_to_enu is not None)
                 if self.anchor is not None:
                     fields.update(
                         gps_anchor=self.anchor.state(now),

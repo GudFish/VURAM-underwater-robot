@@ -20,11 +20,12 @@
   <arg name="dr_valid_topic" default="/dvl/dr_valid"/>
   <arg name="position_std_min" default="0.2"/>
   <arg name="pose_timeout" default="0.5"/>
-  <!-- Host-side GPS anchor: while the GPS fix is healthy (fix_type / sats /
-       HDOP gate, settled) the forwarded DVL position tracks the GPS frame via
-       a slow offset filter; any degradation freezes the offset immediately so
-       a dive continues from the last GPS-corrected point. No EKF source
-       switching, so the position never jumps. Depth is never anchored. -->
+  <!-- Align the A50's reset-relative DR axes using a fresh FC attitude. -->
+  <arg name="align_dr_frame" default="true"/>
+  <arg name="attitude_topic" default="/mavros/imu/data"/>
+  <arg name="attitude_timeout" default="0.3"/>
+  <!-- The GPS offset freezes on bad or stale fixes. The rotated DVL pose
+       continues from the last GPS-corrected point. -->
   <arg name="gps_anchor" default="true"/>
   <arg name="gps_topic" default="/mavros/gpsstatus/gps1/raw"/>
   <arg name="gp_origin_topic" default="/mavros/global_position/gp_origin"/>
@@ -32,6 +33,7 @@
   <arg name="gps_min_satellites" default="10"/>
   <arg name="gps_max_hdop" default="1.5"/>
   <arg name="gps_settle_s" default="3.0"/>
+  <arg name="gps_fix_timeout_s" default="2.0"/>
   <arg name="gps_anchor_tau_s" default="10.0"/>
   <arg name="gps_anchor_max_snap_m" default="2.0"/>
   <arg name="connected_topic" default="/dvl/connected"/>
@@ -84,6 +86,9 @@
     <param name="dr_valid_topic" value="$(arg dr_valid_topic)"/>
     <param name="position_std_min" value="$(arg position_std_min)"/>
     <param name="pose_timeout" value="$(arg pose_timeout)"/>
+    <param name="align_dr_frame" type="bool" value="$(arg align_dr_frame)"/>
+    <param name="attitude_topic" value="$(arg attitude_topic)"/>
+    <param name="attitude_timeout" value="$(arg attitude_timeout)"/>
     <param name="gps_anchor" type="bool" value="$(arg gps_anchor)"/>
     <param name="gps_topic" value="$(arg gps_topic)"/>
     <param name="gp_origin_topic" value="$(arg gp_origin_topic)"/>
@@ -91,6 +96,7 @@
     <param name="gps_min_satellites" value="$(arg gps_min_satellites)"/>
     <param name="gps_max_hdop" value="$(arg gps_max_hdop)"/>
     <param name="gps_settle_s" value="$(arg gps_settle_s)"/>
+    <param name="gps_fix_timeout_s" value="$(arg gps_fix_timeout_s)"/>
     <param name="gps_anchor_tau_s" value="$(arg gps_anchor_tau_s)"/>
     <param name="gps_anchor_max_snap_m" value="$(arg gps_anchor_max_snap_m)"/>
   </node>
