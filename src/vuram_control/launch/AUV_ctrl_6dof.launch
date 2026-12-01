@@ -19,11 +19,14 @@
   <arg name="start_boundary" default="true"/>
 
   <!-- ==================== DVL 定位参数 ==================== -->
-  <!-- use_dvl: 启动 DVL 驱动节点并发布 /dvl/odom 等话题（默认 false）。
+  <!-- use_dvl: 并行启用 ROS 侧 DVL 里程计（默认 false）。
+       start_dvl: 允许本 launch 启动 DVL 驱动；false 时复用外部驱动。
+       dvl_to_mavros: 向飞控转发 DVL 位姿和速度（默认 false）。
        odom_source: 定位/TF 来源 — mavros（默认）| dvl（DVL 定位接管 TF 树）。
        dvl_ip: DVL A50 静态 IP。 -->
   <arg name="use_dvl" default="false"/>
   <arg name="start_dvl" default="false"/>
+  <arg name="dvl_to_mavros" default="false"/>
   <arg name="odom_source" default="mavros"/>
   <arg name="dvl_ip" default="192.168.1.95"/>
   <arg name="dvl_mode" default="dvl_fused"/>
@@ -69,13 +72,10 @@
   </node> -->
 
   <!-- ==================== DVL 里程计节点（可选） ==================== -->
-  <!-- use_dvl: 启动 DVL 驱动，发布 /dvl/odom（由 dvl_mode 选择，默认 20 Hz）、/dvl/velocity、
-       /dvl/altitude 等话题（默认 false，不影响原有链路）。
-       odom_source: 定位/TF 来源 — mavros（默认：map→base_link 由飞控 EKF
-       经 tf_baselink_map_node 提供）| dvl（odom→base_link 由 DVL 广播，
-       mavros TF 关闭，RViz 切换为 odom 固定帧；隐含启动 DVL 节点）。
-       首次连上 DVL 后自动 reset_dead_reckoning 一次，从原点重新建立坐标系。 -->
-  <include if="$(eval arg('start_dvl') and (arg('use_dvl') or arg('odom_source') == 'dvl'))"
+  <!-- odom_source:=dvl 时由 DVL 里程计发布 odom→base_link，RViz 使用 odom 固定帧。
+       本 launch 启动的 DVL 驱动会在首次连接时复位航位推算。 -->
+  <arg name="start_dvl_odometry" value="$(eval arg('start_dvl') and (arg('use_dvl') or arg('odom_source') == 'dvl'))"/>
+  <include if="$(arg start_dvl_odometry)"
            file="$(find dvl_odometry)/launch/dvl_odometry.launch">
     <arg name="mode" value="$(arg dvl_mode)"/>
     <arg name="ip" value="$(arg dvl_ip)"/>
@@ -85,6 +85,14 @@
     <arg name="vel_timeout" value="$(arg dvl_timeout)"/>
     <arg name="dr_timeout" value="$(arg dvl_timeout)"/>
     <arg name="publish_tf" value="$(eval arg('odom_source') == 'dvl')"/>
+  </include>
+
+  <!-- 已由 ROS 里程计启动驱动时，桥接复用同一组 DVL 话题。 -->
+  <include if="$(arg dvl_to_mavros)"
+           file="$(find dvl_odometry)/launch/dvl_to_mavros.launch">
+    <arg name="start_driver" value="$(eval arg('start_dvl') and not arg('start_dvl_odometry'))"/>
+    <arg name="ip" value="$(arg dvl_ip)"/>
+    <arg name="state_topic" value="$(arg state_topic)"/>
   </include>
 
   <!-- ==================== 预留节点 ==================== -->

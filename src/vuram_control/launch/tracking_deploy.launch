@@ -46,10 +46,12 @@
   <arg name="param_wait_timeout" default="180.0"/>
   <arg name="param_pull_service" default="/mavros/param/pull"/>
   <!-- Select control odometry and its TF/RViz configuration together.
-       start_dvl=false reuses an already-running DVL stack. -->
+       start_dvl=false reuses an already-running DVL stack.
+       dvl_to_mavros=true forwards DVL pose and velocity to the FC. -->
   <arg name="odom_source" default="mavros"/>
   <arg name="use_dvl" default="false"/>
   <arg name="start_dvl" default="false"/>
+  <arg name="dvl_to_mavros" default="false"/>
   <arg name="dvl_ip" default="192.168.1.95"/>
   <!-- Device fusion estimates body angular rates from successive DR attitudes. -->
   <arg name="dvl_mode" default="dvl_fused"/>
@@ -92,6 +94,7 @@
     <arg name="odom_source" value="$(arg odom_source)"/>
     <arg name="use_dvl" value="$(arg use_dvl)"/>
     <arg name="start_dvl" value="$(arg start_dvl)"/>
+    <arg name="dvl_to_mavros" value="$(arg dvl_to_mavros)"/>
     <arg name="dvl_ip" value="$(arg dvl_ip)"/>
     <arg name="dvl_mode" value="$(arg dvl_mode)"/>
     <arg name="dvl_odom_rate" value="$(arg dvl_odom_rate)"/>

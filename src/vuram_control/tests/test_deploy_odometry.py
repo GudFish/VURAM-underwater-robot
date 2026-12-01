@@ -133,10 +133,23 @@ def test_custom_external_odometry_and_explicit_overrides_remain_supported(deploy
     assert not dvl_nodes(config)
 
 
-def test_mavros_source_never_starts_dvl_even_when_start_flag_is_true(deployment):
+def test_mavros_source_without_dvl_bridge_does_not_start_driver(deployment):
     _, expand = deployment
     config, _ = expand('odom_source:=mavros', 'start_dvl:=true', 'enable_rviz:=false')
     assert not dvl_nodes(config)
+
+
+@pytest.mark.parametrize('start_dvl', [False, True])
+def test_mavros_odometry_can_use_dvl_bridge(deployment, start_dvl):
+    name, expand = deployment
+    config, params = expand('dvl_to_mavros:=true', 'start_dvl:=' + str(start_dvl).lower(),
+                            'dvl_ip:=192.168.1.96', 'enable_rviz:=false')
+    expected = ['dvl_to_mavros_node']
+    if start_dvl:
+        expected.append('dvl_velocity_node')
+        assert params['/dvl_velocity_node/ip'] == '192.168.1.96'
+    assert sorted(node.name for node in dvl_nodes(config)) == expected
+    assert params['/' + name + '/odom_topic'] == '/mavros/local_position/odom'
 
 
 def test_unknown_odometry_source_is_rejected_during_launch_expansion(deployment):

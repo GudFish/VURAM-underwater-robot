@@ -30,6 +30,7 @@ def test_default_has_one_mavros_bridge_and_shared_telemetry_node(expand, launch)
     config, params = expand(launch)
     for name in ('mavros', 'set_6dof_cmd', 'mavros_telemetry'):
         assert sum(node.name == name for node in config.nodes) == 1
+    assert not any(node.package == 'dvl_odometry' for node in config.nodes)
     assert params['/mavros_telemetry/mavros_telemetry_rate'] == 20.
     assert params['/mavros_telemetry/message_interval_service'] == '/mavros/set_message_interval'
     assert params['/mavros_telemetry/ready_topic'] == params['/set_6dof_cmd/ready_topic']
@@ -70,6 +71,28 @@ def test_enabling_parallel_dvl_does_not_publish_into_mavros_odometry(expand):
     assert params['/dvl_odometry_node/odom_frame'] == 'odom'
     assert params['/dvl_odometry_node/publish_tf'] is False
     assert sum(node.name == 'mavros_telemetry' for node in config.nodes) == 1
+
+
+@pytest.mark.parametrize('start_dvl,use_dvl,odom_source,drivers,odom_nodes', [
+    ('true', 'false', 'mavros', 1, 0),
+    ('false', 'false', 'mavros', 0, 0),
+    ('true', 'true', 'mavros', 1, 1),
+    ('true', 'false', 'dvl', 1, 1),
+])
+def test_dvl_to_mavros_uses_a_single_driver(expand, start_dvl, use_dvl, odom_source,
+                                          drivers, odom_nodes):
+    config, params = expand('AUV_ctrl_6dof.launch', 'dvl_to_mavros:=true',
+                            'start_dvl:='+start_dvl, 'use_dvl:='+use_dvl,
+                            'odom_source:='+odom_source, 'dvl_ip:=192.168.1.96',
+                            'state_topic:=/robot/state')
+    assert sum(node.name == 'dvl_to_mavros_node' for node in config.nodes) == 1
+    assert sum(node.name == 'dvl_velocity_node' for node in config.nodes) == drivers
+    assert sum(node.name == 'dvl_odometry_node' for node in config.nodes) == odom_nodes
+    assert params['/dvl_to_mavros_node/state_topic'] == '/robot/state'
+    assert params['/dvl_to_mavros_node/send_position'] is True
+    assert params['/dvl_to_mavros_node/gps_anchor'] is True
+    if drivers:
+        assert params['/dvl_velocity_node/ip'] == '192.168.1.96'
 
 
 def test_common_setup_can_be_disabled_when_rates_are_managed_externally(expand):

@@ -45,6 +45,18 @@ def test_goal_entry_selects_one_controller_with_one_complete_stack(expand, contr
 
 
 @pytest.mark.parametrize('controller', ['policy', 'pd'])
+def test_goal_passes_dvl_bridge_options_to_tracking(expand, controller):
+    config, params = expand('goal_deploy.launch', 'controller:='+controller,
+                            'start_dvl:=true', 'dvl_to_mavros:=true', 'enable_rviz:=false')
+    name = 'policy_inference' if controller == 'policy' else 'pd_controller'
+    assert sorted(node.name for node in config.nodes if node.package == 'dvl_odometry') == [
+        'dvl_to_mavros_node', 'dvl_velocity_node']
+    assert sum(node.name == 'mavros' for node in config.nodes) == 1
+    assert params['/goal_planner/odom_topic'] == '/mavros/local_position/odom'
+    assert params['/'+name+'/odom_topic'] == '/mavros/local_position/odom'
+
+
+@pytest.mark.parametrize('controller', ['policy', 'pd'])
 @pytest.mark.parametrize('start', [False, True])
 def test_dvl_selection_and_all_reference_frames_are_consistent(expand, controller, start):
     config, params = expand('goal_deploy.launch', 'controller:='+controller,
