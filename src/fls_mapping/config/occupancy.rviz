@@ -1,0 +1,61 @@
+Panels:
+  - Class: rviz/Displays
+    Name: Displays
+  - Class: rviz/Views
+    Name: Views
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz/Grid
+      Enabled: true
+      Name: Metre grid
+      Plane Cell Count: 35
+      Cell Size: 1
+      Alpha: 0.5
+      Value: true
+    - Class: rviz/Map
+      Enabled: true
+      Name: Sonar occupancy
+      Topic: /fls_mapping/occupancy
+      Color Scheme: map
+      Alpha: 0.90
+      Draw Behind: true
+      Value: true
+    - Class: rviz/Marker
+      Enabled: true
+      Name: Sonar field of view
+      Marker Topic: /fls_mapping/field_of_view
+      Queue Size: 20
+      Value: true
+    - Class: rviz/RobotModel
+      Enabled: true
+      Name: AUV
+      Robot Description: robot_description
+      Visual Enabled: true
+      Collision Enabled: false
+      Value: true
+  Enabled: true
+  Global Options:
+    Background Color: 45; 51; 60
+    Fixed Frame: map
+    Frame Rate: 30
+  Name: ""
+  Tools:
+    - Class: rviz/Interact
+    - Class: rviz/MoveCamera
+    - Class: rviz/Select
+    - Class: rviz/FocusCamera
+    - Class: rviz/Measure
+  Views:
+    Current:
+      Class: rviz/TopDownOrtho
+      Name: Top-down
+      Scale: 28
+      Target Frame: <Fixed Frame>
+      Angle: 0
+      X: 0
+      Y: 0
+    Saved: ~
+Window Geometry:
+  Width: 1200
+  Height: 850

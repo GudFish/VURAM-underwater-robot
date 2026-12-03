@@ -1,0 +1,85 @@
+<?xml version="1.0"?>
+<launch>
+  <!-- Mapping-only entry point derived from target_tracking_simulation.launch. -->
+  <arg name="source" default="sim" doc="sim, bag or live"/>
+  <arg name="start_mavros" default="true"/>
+  <!-- Learn the remote UDP endpoint from the first MAVProxy packet. -->
+  <arg name="fcu_url" default="udp://127.0.0.1:14551@"/>
+  <arg name="show_rviz" default="true"/>
+  <arg name="publish_base_tf" default="$(eval arg('source') != 'live')"/>
+  <arg name="odom_topic" default="/mavros/local_position/odom"/>
+  <arg name="map_frame" default="map"/>
+  <arg name="base_frame" default="base_link"/>
+  <arg name="sonar_frame" default="sonar_frame"/>
+  <arg name="image_topic" default="/forward_sonar/image_raw"/>
+  <arg name="metadata_topic" default="/forward_sonar/metadata"/>
+  <arg name="bearing_sign" default="1"/>
+  <arg name="sensor_xyz" default="[0.0, 0.0, 0.0]"/>
+  <arg name="sensor_rpy_deg" default="[0.0, 0.0, 0.0]"/>
+  <arg name="geometry_file" default="$(find fls_detector)/config/bhq750d_historical_256_geometry.yaml"/>
+  <arg name="max_pose_gap" default="$(eval 0.45 if arg('source') == 'bag' else 0.30)"/>
+  <arg name="config_file" default="$(find fls_mapping)/config/mapping.yaml"/>
+
+  <arg name="sonar_config" default="$(find fls_detector)/config/bhq750d_hf.yaml"/>
+  <arg name="sonar_range" default="15.0"/>
+  <arg name="sonar_min_range" default="0.2"/>
+  <arg name="sonar_fov_deg" default="130.0"/>
+  <arg name="sonar_multipath" default="false"/>
+  <arg name="random_seed" default="42"/>
+  <arg name="test_scene" default="true"/>
+
+  <group if="$(eval arg('source') == 'sim')">
+    <remap from="/forward_sonar/metadata" to="$(arg metadata_topic)"/>
+    <!-- Use the MAVROS portion of the existing control launch only. -->
+    <include if="$(arg start_mavros)" file="$(find vuram_control)/launch/apm.launch">
+      <arg name="fcu_url" value="$(arg fcu_url)"/>
+    </include>
+
+    <include file="$(find fls_detector)/launch/forward_sonar_sim.launch">
+      <arg name="backend" value="raytrace"/>
+      <arg name="config_file" value="$(arg sonar_config)"/>
+      <arg name="multipath" value="$(arg sonar_multipath)"/>
+      <arg name="max_range" value="$(arg sonar_range)"/>
+      <arg name="min_range" value="$(arg sonar_min_range)"/>
+      <arg name="fov_deg" value="$(arg sonar_fov_deg)"/>
+      <arg name="random_seed" value="$(arg random_seed)"/>
+      <arg name="robot_odom_topic" value="$(arg odom_topic)"/>
+      <arg name="raw_image_topic" value="$(arg image_topic)"/>
+      <arg name="show_range" value="false"/>
+      <arg name="show_window" value="false"/>
+    </include>
+    <param name="/forward_sonar_sim/frame_id" value="$(arg sonar_frame)"/>
+    <param name="/forward_sonar_sim/publish_waiting_image" value="false"/>
+
+    <!-- Static boxes in odometry coordinates. Default SITL heading is north (+Y in ENU). -->
+    <rosparam if="$(arg test_scene)" param="/forward_sonar_sim/walls">
+      - {position: [0.0, 5.1, -0.7], size: [6.0, 0.2, 4.0]}
+      - {position: [1.8, 3.2, -0.7], size: [0.45, 0.45, 3.0]}
+      - {position: [-2.0, 4.0, -0.7], size: [0.65, 0.45, 3.0]}
+    </rosparam>
+  </group>
+
+  <include file="$(find fls_mapping)/launch/mapping.launch">
+    <arg name="source" value="$(arg source)"/>
+    <arg name="config_file" value="$(arg config_file)"/>
+    <arg name="geometry_file" value="$(arg geometry_file)"/>
+    <arg name="max_pose_gap" value="$(arg max_pose_gap)"/>
+    <arg name="image_topic" value="$(arg image_topic)"/>
+    <arg name="metadata_topic" value="$(arg metadata_topic)"/>
+    <arg name="odom_topic" value="$(arg odom_topic)"/>
+    <arg name="map_frame" value="$(arg map_frame)"/>
+    <arg name="base_frame" value="$(arg base_frame)"/>
+    <arg name="sonar_frame" value="$(arg sonar_frame)"/>
+    <arg name="bearing_sign" value="$(arg bearing_sign)"/>
+    <arg name="sensor_xyz" value="$(arg sensor_xyz)"/>
+    <arg name="sensor_rpy_deg" value="$(arg sensor_rpy_deg)"/>
+    <arg name="publish_base_tf" value="$(arg publish_base_tf)"/>
+  </include>
+
+  <group if="$(arg show_rviz)">
+    <param name="robot_description" textfile="$(find vuram_description)/urdf/vuram.urdf"/>
+    <node name="robot_state_publisher" pkg="robot_state_publisher" type="robot_state_publisher"/>
+    <node name="rviz" pkg="rviz" type="rviz"
+          args="-d $(find fls_mapping)/config/occupancy.rviz -f $(arg map_frame)" output="screen"/>
+  </group>
+</launch>

@@ -1,0 +1,35 @@
+<?xml version="1.0"?>
+<launch>
+  <arg name="source" default="live"/>
+  <arg name="config_file" default="$(find fls_mapping)/config/mapping.yaml"/>
+  <arg name="geometry_file" default="$(find fls_detector)/config/bhq750d_historical_256_geometry.yaml"/>
+  <arg name="max_pose_gap" default="$(eval 0.45 if arg('source') == 'bag' else 0.30)"/>
+  <arg name="image_topic" default="/forward_sonar/image_raw"/>
+  <arg name="metadata_topic" default="/forward_sonar/metadata"/>
+  <arg name="odom_topic" default="/mavros/local_position/odom"/>
+  <arg name="map_frame" default="map"/>
+  <arg name="base_frame" default="base_link"/>
+  <arg name="sonar_frame" default="sonar_frame"/>
+  <arg name="bearing_sign" default="1"/>
+  <arg name="sensor_xyz" default="[0.0, 0.0, 0.0]"/>
+  <arg name="sensor_rpy_deg" default="[0.0, 0.0, 0.0]"/>
+  <arg name="publish_base_tf" default="false"/>
+  <arg name="required" default="true"/>
+
+  <node name="fls_mapping" pkg="fls_mapping" type="fls_mapping_node.py" output="screen" required="$(arg required)">
+    <rosparam command="load" file="$(arg config_file)"/>
+    <param name="max_pose_gap" value="$(arg max_pose_gap)"/>
+    <param name="source" value="$(arg source)"/>
+    <param name="geometry_file" value="$(arg geometry_file)"/>
+    <param name="image_topic" value="$(arg image_topic)"/>
+    <param name="metadata_topic" value="$(arg metadata_topic)"/>
+    <param name="odom_topic" value="$(arg odom_topic)"/>
+    <param name="map_frame" value="$(arg map_frame)"/>
+    <param name="base_frame" value="$(arg base_frame)"/>
+    <param name="sonar_frame" value="$(arg sonar_frame)"/>
+    <param name="bearing_sign" value="$(arg bearing_sign)"/>
+    <param name="publish_base_tf" value="$(arg publish_base_tf)"/>
+    <rosparam param="sensor_xyz" subst_value="true">$(arg sensor_xyz)</rosparam>
+    <rosparam param="sensor_rpy_deg" subst_value="true">$(arg sensor_rpy_deg)</rosparam>
+  </node>
+</launch>

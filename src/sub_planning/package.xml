@@ -64,6 +64,8 @@
   <build_export_depend>std_msgs</build_export_depend>
   <build_export_depend>visualization_msgs</build_export_depend>
   <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>fls_detector</exec_depend>
+  <exec_depend>fls_mapping</exec_depend>
   <exec_depend>mavros</exec_depend>
   <exec_depend>nav_msgs</exec_depend>
   <exec_depend>mavros_msgs</exec_depend>
@@ -77,6 +79,8 @@
   <exec_depend>tf2_ros</exec_depend>
   <exec_depend>visualization_msgs</exec_depend>
   <exec_depend>rviz</exec_depend>
+  <exec_depend>vuram_control</exec_depend>
+  <exec_depend>vuram_description</exec_depend>
 
 
   <!-- The export tag contains other, unspecified, tags -->

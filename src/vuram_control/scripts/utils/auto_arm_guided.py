@@ -4,7 +4,7 @@
 """
 功能：在仿真启动后自动将飞控切换到 GUIDED 模式并解锁（ARM）。
       等待场景（目标与障碍物）生成就绪后，再延迟 arm_delay 秒，
-      然后依次调用 MAVROS 服务设置 GUIDED 并 ARM。
+      然后请求 GUIDED，等飞控回报模式后再 ARM。
       这样确保每次测试在相同的场景初始状态下开始，保证对比公正。
 
 用法：
@@ -12,7 +12,49 @@
 """
 import rospy
 from geometry_msgs.msg import PoseStamped
+from mavros_msgs.msg import State
 from mavros_msgs.srv import CommandBool, SetMode
+
+
+def guide_and_arm(get_state, set_mode, arming, retry_timeout):
+    """Use the reported flight mode and arming state to advance each stage."""
+    deadline = rospy.Time.now().to_sec() + retry_timeout
+    guided_confirmed = False
+    while not rospy.is_shutdown():
+        state = get_state()
+        guided = state.connected and state.mode == 'GUIDED'
+        if guided:
+            if not guided_confirmed:
+                guided_confirmed = True
+                deadline = rospy.Time.now().to_sec() + retry_timeout
+                rospy.loginfo('[AutoArm] FCU confirmed GUIDED mode')
+            if state.armed:
+                rospy.loginfo('[AutoArm] FCU confirmed armed in GUIDED')
+                return True
+
+        if rospy.Time.now().to_sec() >= deadline:
+            stage = 'arming in GUIDED' if guided_confirmed else 'GUIDED mode'
+            rospy.logerr('[AutoArm] timed out waiting for %s (connected=%s, mode=%s, armed=%s)',
+                         stage, state.connected, state.mode or 'unknown', state.armed)
+            return False
+
+        try:
+            if not state.connected:
+                rospy.loginfo_throttle(5.0, '[AutoArm] waiting for FCU connection')
+            elif guided:
+                if not arming(value=True).success:
+                    rospy.logwarn('[AutoArm] arming request failed; will retry in GUIDED')
+            elif set_mode(custom_mode='GUIDED').mode_sent:
+                rospy.loginfo_throttle(5.0, '[AutoArm] GUIDED requested, awaiting FCU confirmation')
+            else:
+                rospy.logwarn('[AutoArm] MAVROS could not send GUIDED request; will retry')
+        except rospy.ServiceException as exc:
+            rospy.logwarn('[AutoArm] MAVROS service request failed: %s', exc)
+
+        remaining = deadline - rospy.Time.now().to_sec()
+        if remaining > 0:
+            rospy.sleep(min(2.0, remaining))
+    return False
 
 
 def main():
@@ -73,52 +115,19 @@ def main():
     set_mode = rospy.ServiceProxy('/mavros/set_mode', SetMode)
     arming = rospy.ServiceProxy('/mavros/cmd/arming', CommandBool)
 
-    # ====================================================================
-    #  阶段 4: 设置 GUIDED 模式
-    # ====================================================================
-    deadline = rospy.Time.now().to_sec() + retry_timeout
-    guided_ok = False
-    while not rospy.is_shutdown() and rospy.Time.now().to_sec() < deadline:
-        try:
-            resp = set_mode(custom_mode='GUIDED')
-            if resp.mode_sent:
-                rospy.loginfo('[AutoArm] GUIDED mode set successfully')
-                guided_ok = True
-                break
-            rospy.logwarn('[AutoArm] set_mode returned mode_sent=False, retrying...')
-        except rospy.ServiceException as e:
-            rospy.logwarn('[AutoArm] set_mode service call failed: %s', str(e))
-        rospy.sleep(2.0)
+    state = State()
 
-    if not guided_ok:
-        rospy.logerr('[AutoArm] failed to set GUIDED mode within %.1fs', retry_timeout)
-        return
+    def state_cb(msg):
+        nonlocal state
+        state = msg
 
-    rospy.sleep(1.0)  # 等待模式切换生效
-
-    # ====================================================================
-    #  阶段 5: 解锁 ARM
-    # ====================================================================
-    deadline = rospy.Time.now().to_sec() + retry_timeout
-    arm_ok = False
-    while not rospy.is_shutdown() and rospy.Time.now().to_sec() < deadline:
-        try:
-            resp = arming(value=True)
-            if resp.success:
-                rospy.loginfo('[AutoArm] vehicle ARMED successfully')
-                arm_ok = True
-                break
-            rospy.logwarn('[AutoArm] arming returned success=False, retrying...')
-        except rospy.ServiceException as e:
-            rospy.logwarn('[AutoArm] arming service call failed: %s', str(e))
-        rospy.sleep(2.0)
-
-    if not arm_ok:
-        rospy.logerr('[AutoArm] failed to ARM within %.1fs', retry_timeout)
-        return
-
-    rospy.loginfo('[AutoArm] auto-arm sequence complete. node exiting.')
-    rospy.signal_shutdown('auto_arm_complete')
+    state_sub = rospy.Subscriber('/mavros/state', State, state_cb, queue_size=1)
+    try:
+        if guide_and_arm(lambda: state, set_mode, arming, retry_timeout):
+            rospy.loginfo('[AutoArm] auto-arm sequence complete. node exiting.')
+            rospy.signal_shutdown('auto_arm_complete')
+    finally:
+        state_sub.unregister()
 
 
 if __name__ == '__main__':

@@ -1,0 +1,34 @@
+resolution: 0.10              # m per cell
+window_size: 24.0             # minimum side in metres; grows to cover the sonar range
+
+preprocessing:
+  enabled: true
+  denoise_method: median
+  row_background_enabled: false  # preserve wide wall returns by default
+  row_background_alpha: 1.0
+detection:
+  min_intensity: 65
+  min_prominence: 30
+  background_window_m: 0.55
+  free_guard_m: 0.35
+  free_enabled: true
+
+fusion:
+  hit_log_odds: 0.95
+  miss_log_odds: -0.30
+  occupied_threshold: 1.25
+  free_threshold: -0.85
+  occupied_timeout: 15.0      # seconds since the last hit in that cell
+  free_timeout: 6.0           # seconds since the last free observation in that cell
+  no_return_confirm_frames: 6 # consecutive valid scans observing a cell without a return
+
+max_pending_age: 0.70         # wall seconds for metadata, pose and TF to arrive
+max_input_age: 1.0            # ROS seconds from frame stamp to fusion
+stale_timeout: 2.0            # ROS seconds without a fused frame until the grid is cleared
+max_tilt_deg: 20.0            # total sensor tilt from horizontal
+depth_reset_m: 0.60           # reset when the sonar leaves the current depth band
+position_jump_m: 1.0          # fixed allowance, plus elapsed time times the speed limit
+max_speed_mps: 3.0
+heading_jump_deg: 25.0
+max_heading_rate_deg_s: 90.0
+default_vertical_fov_deg: 20.0 # nominal when absent from device metadata

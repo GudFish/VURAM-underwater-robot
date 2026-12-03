@@ -10,7 +10,7 @@
 
 
 # for SITL boundary with user define location
-# sim_vehicle.py -v ArduSub -l 31.284730,121.211700,0,0 --console
+# sim_vehicle.py -v ArduSub -l 31.284730,121.211700,0,0 --console --mavproxy-args="--streamrate=20"
 # --mavproxy-args="--streamrate=-1"
 # set streamrate -1
 gps_points:
