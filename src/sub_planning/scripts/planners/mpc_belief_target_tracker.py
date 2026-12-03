@@ -20,7 +20,8 @@ SCRIPT_ROOT = Path(__file__).resolve().parents[1]
 if str(SCRIPT_ROOT) not in sys.path:
     sys.path.insert(0, str(SCRIPT_ROOT))
 
-from utils.boundary_constraints import load_boundary_halfspaces
+from planners.boundary_constraints import load_boundary_halfspaces
+from planners.tracking_input import TrackingInput, odometry_state
 
 
 def wrap_pi(angle):
@@ -54,6 +55,8 @@ class BeliefAwareMPCTracker:
         self.yaw_topic = rospy.get_param('~yaw_topic', '/target_yaw')
 
         self.control_rate = float(rospy.get_param('~control_rate', 5.0))
+        if not math.isfinite(self.control_rate) or self.control_rate <= 0:
+            raise ValueError('control_rate must be positive and finite')
         self.dt = float(rospy.get_param('~mpc_dt', 0.20))
         self.N = int(rospy.get_param('~horizon_steps', 12))
 
@@ -145,10 +148,9 @@ class BeliefAwareMPCTracker:
         self.n32 = float(dyn.get('n32', 0.0))
         self.n33 = float(dyn.get('n33', 6.0))
 
-        self.have_odom = False
-        self.have_belief = False
-        self.latest_bearing = None
-        self.latest_bearing_stamp = None
+        self.odom_input = TrackingInput('odom_timeout', 0.5)
+        self.target_input = TrackingInput('target_timeout', 1.0)
+        self.bearing_sample = None
         self.scene_candidates_world = []
         self.scene_candidates_stamp = None
 
@@ -524,43 +526,14 @@ class BeliefAwareMPCTracker:
         self.ubx = ([self.u_max] * self.N) + ([self.v_max] * self.N) + ([math.pi] * self.N)
 
     def odom_cb(self, msg):
-        """
-        功能：执行 `odom_cb` 对应的核心处理逻辑。
-        输入：`msg` 为对应订阅话题的 ROS 消息；其余输入依赖当前对象缓存状态。
-        输出：无显式返回；通过更新内部状态、发布消息或执行副作用完成功能。
-        """
-        self.x = msg.pose.pose.position.x
-        self.y = msg.pose.pose.position.y
-        q = msg.pose.pose.orientation
-        siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
-        cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
-        self.psi = math.atan2(siny_cosp, cosy_cosp)
-        vx_w = msg.twist.twist.linear.x
-        vy_w = msg.twist.twist.linear.y
-        c = math.cos(self.psi)
-        s = math.sin(self.psi)
-        self.u = c * vx_w + s * vy_w
-        self.v = -s * vx_w + c * vy_w
-        self.r = msg.twist.twist.angular.z
-        self.have_odom = True
+        self.odom_input.update(msg.header, odometry_state(msg))
 
     def belief_cb(self, msg):
-        """
-        功能：处理目标 belief 消息并更新内部估计状态。
-        输入：`msg` 为对应订阅话题的 ROS 消息；其余输入依赖当前对象缓存状态。
-        输出：无显式返回；通过更新内部状态、发布消息或执行副作用完成功能。
-        """
-        self.target_x = msg.pose.pose.position.x
-        self.target_y = msg.pose.pose.position.y
-        self.target_vx = msg.twist.twist.linear.x
-        self.target_vy = msg.twist.twist.linear.y
-        self.target_cov_xx = msg.pose.covariance[0]
-        self.target_cov_xy = msg.pose.covariance[1]
-        self.target_cov_yy = msg.pose.covariance[7]
-        self.target_cov_vxvx = msg.twist.covariance[0]
-        self.target_cov_vxvy = msg.twist.covariance[1]
-        self.target_cov_vyvy = msg.twist.covariance[7]
-        self.have_belief = True
+        pos = msg.pose.pose.position
+        vel = msg.twist.twist.linear
+        pc, vc = msg.pose.covariance, msg.twist.covariance
+        self.target_input.update(msg.header, (
+            pos.x, pos.y, vel.x, vel.y, pc[0], pc[1], pc[7], vc[0], vc[1], vc[7]))
 
     def bearing_cb(self, msg):
         """
@@ -568,8 +541,8 @@ class BeliefAwareMPCTracker:
         输入：`msg` 为对应订阅话题的 ROS 消息；其余输入依赖当前对象缓存状态。
         输出：无显式返回；通过更新内部状态、发布消息或执行副作用完成功能。
         """
-        self.latest_bearing = wrap_pi(float(msg.data))
-        self.latest_bearing_stamp = rospy.Time.now()
+        angle = float(msg.data)
+        self.bearing_sample = (time.monotonic(), angle) if math.isfinite(angle) else None
 
     def fresh_bearing(self):
         """
@@ -577,12 +550,10 @@ class BeliefAwareMPCTracker:
         输入：无显式输入参数；主要依赖对象当前状态、成员配置或全局上下文。
         输出：返回布尔值或状态判定结果。
         """
-        if self.latest_bearing is None or self.latest_bearing_stamp is None:
-            return None
-        age = (rospy.Time.now() - self.latest_bearing_stamp).to_sec()
-        if age > max(self.bearing_search_timeout, 0.0):
-            return None
-        return self.latest_bearing
+        sample = self.bearing_sample
+        if sample is not None and time.monotonic() - sample[0] <= self.bearing_search_timeout:
+            return wrap_pi(sample[1])
+        return None
 
     def estimated_target_bearing(self):
         """
@@ -591,7 +562,7 @@ class BeliefAwareMPCTracker:
         输入：无显式输入参数；依赖当前缓存的目标估计与机器人状态。
         输出：返回机器人系方位角（rad）或 None（无有效估计）。
         """
-        if not self.have_belief:
+        if self.target_input.read() is None:
             return None
         dx = self.target_x - self.x
         dy = self.target_y - self.y
@@ -605,16 +576,19 @@ class BeliefAwareMPCTracker:
         输入：`msg` 为对应订阅话题的 ROS 消息；其余输入依赖当前对象缓存状态。
         输出：无显式返回；通过更新内部状态、发布消息或执行副作用完成功能。
         """
-        if not self.have_odom or len(msg.data) < 1:
+        odom = self.odom_input.read()
+        if odom is None or not msg.data or not math.isfinite(msg.data[0]):
+            self.scene_candidates_world = []
             return
 
-        count = max(0, int(round(float(msg.data[0]))))
+        x, y, yaw, _, _, _ = odom.values
         stride = 8
+        count = min(max(0, round(msg.data[0])), (len(msg.data) - 1) // stride)
         candidates = []
         for idx in range(count):
             base = 1 + idx * stride
-            if base + stride > len(msg.data):
-                break
+            if not all(map(math.isfinite, msg.data[base:base + stride])):
+                continue
 
             measured_range = max(0.0, float(msg.data[base]))
             bearing = wrap_pi(float(msg.data[base + 1]))
@@ -623,9 +597,9 @@ class BeliefAwareMPCTracker:
             if score < self.active_scene_min_score:
                 continue
 
-            world_bearing = wrap_pi(self.psi + bearing)
-            wx = self.x + measured_range * math.cos(world_bearing)
-            wy = self.y + measured_range * math.sin(world_bearing)
+            world_bearing = wrap_pi(yaw + bearing)
+            wx = x + measured_range * math.cos(world_bearing)
+            wy = y + measured_range * math.sin(world_bearing)
             weight = score * (1.0 - uncertainty) / math.sqrt(max(measured_range, 1.0))
             candidates.append(
                 {
@@ -807,10 +781,9 @@ class BeliefAwareMPCTracker:
         vel_msg.linear.x = vx_body
         vel_msg.linear.y = vy_body
         vel_msg.linear.z = 0.0
-        yaw_msg = Float32()
-        yaw_msg.data = yaw
         self.vel_pub.publish(vel_msg)
-        self.yaw_pub.publish(yaw_msg)
+        if yaw is not None:
+            self.yaw_pub.publish(Float32(data=yaw))
 
     def publish_search_cmd(self):
         """
@@ -848,19 +821,32 @@ class BeliefAwareMPCTracker:
         self.last_cmd_yaw = world_bearing
         self.publish_cmd(vx_cmd, vy_cmd, world_bearing)
 
+    def stop_motion(self, reason):
+        self.last_cmd_u = self.last_cmd_v = 0.0
+        self.last_lam_x = self.last_lam_g = None
+        self.publish_cmd(0.0, 0.0, None)
+        rospy.logwarn_throttle(2.0, 'Target tracking paused: %s', reason)
+
     def run(self):
         """
         功能：执行 `run` 对应的核心处理逻辑。
         输入：无显式输入参数；主要依赖对象当前状态、成员配置或全局上下文。
         输出：无显式返回；持续进入事件循环并保持节点运行。
         """
-        rate = rospy.Rate(self.control_rate)
+        rate = rospy.Rate(self.control_rate, reset=True)
         while not rospy.is_shutdown():
-            if not self.have_odom:
-                rospy.logwarn_throttle(2.0, '[BeliefAwareMPC] waiting for odom...')
+            odom = self.odom_input.read()
+            if odom is None:
+                self.stop_motion('odometry missing, stale or invalid')
                 rate.sleep()
                 continue
-            if not self.have_belief:
+            self.x, self.y, self.psi, self.u, self.v, self.r = odom.values
+            target = self.target_input.read()
+            if target is None and self.target_input.latest is not None:
+                self.stop_motion('target input stale or invalid')
+                rate.sleep()
+                continue
+            if target is None:
                 rospy.logwarn_throttle(2.0, '[BeliefAwareMPC] waiting for target belief; running search behavior...')
                 self.alpha_pub.publish(Float32(data=float('nan')))  # 无 belief 时 α 无意义
                 if self.search_enable:
@@ -876,17 +862,28 @@ class BeliefAwareMPCTracker:
                         )
                 rate.sleep()
                 continue
+            (self.target_x, self.target_y, self.target_vx, self.target_vy,
+             self.target_cov_xx, self.target_cov_xy, self.target_cov_yy,
+             self.target_cov_vxvx, self.target_cov_vxvy, self.target_cov_vyvy) = target.values
             if not self._refresh_boundary_constraints():
-                self.publish_cmd(0.0, 0.0, self.last_cmd_yaw)
+                self.stop_motion('boundary unavailable')
                 rate.sleep()
                 continue
 
             try:
                 vx_cmd, vy_cmd, yaw_cmd, reached, sigma0 = self.solve_mpc()
+                if not all(map(math.isfinite, (vx_cmd, vy_cmd, yaw_cmd))):
+                    raise ValueError('non-finite command')
             except Exception as exc:
-                rospy.logwarn_throttle(1.0, '[BeliefAwareMPC] solver failed: %s' % str(exc))
-                vx_cmd, vy_cmd, yaw_cmd, reached, sigma0 = 0.0, 0.0, self.last_cmd_yaw, False, self.belief_scalar_uncertainty()
-                self.alpha_pub.publish(Float32(data=float('nan')))
+                self.stop_motion('solver failed: ' + str(exc))
+                self.alpha_pub.publish(Float32(data=math.nan))
+                rate.sleep()
+                continue
+            if (not self.odom_input.fresh(odom) or self.odom_input.read() is None
+                    or not self.target_input.fresh(target) or self.target_input.read() is None):
+                self.stop_motion('input expired or became invalid during the solve')
+                rate.sleep()
+                continue
 
             self.last_cmd_u = vx_cmd
             self.last_cmd_v = vy_cmd
@@ -913,3 +910,6 @@ if __name__ == '__main__':
         BeliefAwareMPCTracker().run()
     except rospy.ROSInterruptException:
         pass
+    except (ValueError, RuntimeError) as exc:
+        rospy.logfatal('Target tracker stopped: %s', exc)
+        sys.exit(1)

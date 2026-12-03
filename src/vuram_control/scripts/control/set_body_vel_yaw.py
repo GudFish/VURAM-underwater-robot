@@ -7,6 +7,7 @@
 输出：发布速度、姿态或位置控制相关消息，并维护控制器内部状态。
 """
 import sys
+import time
 from pathlib import Path
 
 SCRIPT_ROOT = Path(__file__).resolve().parents[1]
@@ -17,7 +18,6 @@ import rospy
 import math
 import tf
 from mavros_msgs.msg import State, PositionTarget, AttitudeTarget
-from nav_msgs.msg import Odometry
 from geometry_msgs.msg import Vector3, Quaternion, Twist
 from std_msgs.msg import Float32
 
@@ -36,43 +36,31 @@ class CombinedPlanner:
         rospy.init_node('combined_planner', anonymous=True)
 
         self.state_topic = rospy.get_param('~state_topic', '/mavros/state')
-        self.odom_topic = rospy.get_param('~odom_topic', '/mavros/local_position/odom')
         self.cmd_vel_topic = rospy.get_param('~cmd_vel_topic', '/target_velocity')
         self.target_yaw_topic = rospy.get_param('~target_yaw_topic', '/target_yaw')
         self.setpoint_topic = rospy.get_param('~setpoint_topic', '/mavros/setpoint_raw/local')
         self.attitude_topic = rospy.get_param('~attitude_topic', '/mavros/setpoint_raw/attitude')
-        self.control_rate = rospy.get_param('~control_rate', 10.0)
-        self.timeout = rospy.get_param('~timeout', 0.5)
+        self.control_rate = float(rospy.get_param('~control_rate', 10.0))
+        self.timeout = float(rospy.get_param('~timeout', 0.5))
+        if not all(math.isfinite(value) and value > 0 for value in (self.control_rate, self.timeout)):
+            raise ValueError('control_rate and timeout must be positive and finite')
+
+        self.state_sample = None
+        self.velocity_sample = None
+        self.yaw_sample = None
         
         # ---- 订阅 ----
-        self.state_sub = rospy.Subscriber(self.state_topic, State, self.state_cb)
-        self.odom_sub = rospy.Subscriber(self.odom_topic, Odometry, self.odom_cb)
-        self.cmd_vel_sub = rospy.Subscriber(self.cmd_vel_topic, Twist, self.cmd_vel_cb)
-        self.target_yaw_sub = rospy.Subscriber(self.target_yaw_topic, Float32, self.target_yaw_cb)
+        self.state_sub = rospy.Subscriber(self.state_topic, State, self.state_cb, queue_size=1)
+        self.cmd_vel_sub = rospy.Subscriber(self.cmd_vel_topic, Twist, self.cmd_vel_cb, queue_size=1)
+        self.target_yaw_sub = rospy.Subscriber(self.target_yaw_topic, Float32, self.target_yaw_cb, queue_size=1)
 
         # ---- 发布 ----
-        self.vel_pub = rospy.Publisher(self.setpoint_topic, PositionTarget, queue_size=10)
-        self.att_pub = rospy.Publisher(self.attitude_topic, AttitudeTarget, queue_size=10)
-
-        # ---- 状态变量 ----
-        self.current_state = State()
-        self.current_odom = Odometry()
-        
-        self.target_vx = 0.0
-        self.target_vy = 0.0
-        self.target_vz = 0.0
-        self.target_yaw = math.pi/2
-        
-        # 记录最后接收时间
-        self.last_vel_time = rospy.Time.now()
-        self.last_yaw_time = rospy.Time.now()
-        
-        self.vel_received = False
-        self.yaw_received = False
+        self.vel_pub = rospy.Publisher(self.setpoint_topic, PositionTarget, queue_size=1)
+        self.att_pub = rospy.Publisher(self.attitude_topic, AttitudeTarget, queue_size=1)
 
         # 定时器：可配置频率
-        period = 1.0 / max(self.control_rate, 1e-3)
-        self.timer = rospy.Timer(rospy.Duration(period), self.control_loop)
+        period = 1.0 / self.control_rate
+        self.timer = rospy.Timer(rospy.Duration(period), self.control_loop, reset=True)
 
         rospy.loginfo(
             "Combined Planner waiting for external velocity/yaw commands at %.1f Hz...",
@@ -80,20 +68,7 @@ class CombinedPlanner:
         )
 
     def state_cb(self, msg):
-        """
-        功能：执行 `state_cb` 对应的核心处理逻辑。
-        输入：`msg` 为对应订阅话题的 ROS 消息；其余输入依赖当前对象缓存状态。
-        输出：无显式返回；通过更新内部状态、发布消息或执行副作用完成功能。
-        """
-        self.current_state = msg
-
-    def odom_cb(self, msg):
-        """
-        功能：执行 `odom_cb` 对应的核心处理逻辑。
-        输入：`msg` 为对应订阅话题的 ROS 消息；其余输入依赖当前对象缓存状态。
-        输出：无显式返回；通过更新内部状态、发布消息或执行副作用完成功能。
-        """
-        self.current_odom = msg
+        self.state_sample = (time.monotonic(), msg)
 
     def cmd_vel_cb(self, msg):
         """
@@ -101,11 +76,8 @@ class CombinedPlanner:
         输入：`msg` 为对应订阅话题的 ROS 消息；其余输入依赖当前对象缓存状态。
         输出：无显式返回；通过更新内部状态、发布消息或执行副作用完成功能。
         """
-        self.target_vx = msg.linear.x
-        self.target_vy = msg.linear.y
-        self.target_vz = msg.linear.z
-        self.last_vel_time = rospy.Time.now()
-        self.vel_received = True
+        velocity = (msg.linear.x, msg.linear.y, msg.linear.z)
+        self.velocity_sample = (time.monotonic(), velocity) if all(map(math.isfinite, velocity)) else None
 
     def target_yaw_cb(self, msg):
         """
@@ -113,9 +85,7 @@ class CombinedPlanner:
         输入：`msg` 为对应订阅话题的 ROS 消息；其余输入依赖当前对象缓存状态。
         输出：无显式返回；通过更新内部状态、发布消息或执行副作用完成功能。
         """
-        self.target_yaw = msg.data
-        self.last_yaw_time = rospy.Time.now()
-        self.yaw_received = True
+        self.yaw_sample = (time.monotonic(), msg.data) if math.isfinite(msg.data) else None
 
     def control_loop(self, event):
         # 1. 安全检查
@@ -124,27 +94,25 @@ class CombinedPlanner:
         输入：`event` 为 ROS 定时器事件；运行时还依赖对象内部状态与缓存数据。
         输出：无显式返回；通过更新内部状态、发布消息或执行副作用完成功能。
         """
-        if not self.current_state.connected:
-            rospy.logwarn_throttle(5, "Waiting for connection...")
+        now = time.monotonic()
+        state_sample = self.state_sample
+        if state_sample is None or now - state_sample[0] > 3.0 or not state_sample[1].connected:
+            rospy.logwarn_throttle(5, "Waiting for a fresh flight-controller heartbeat...")
             return
-        if self.current_state.mode != "GUIDED" and self.current_state.mode != "ALT_HOLD":
+        state = state_sample[1]
+        if state.mode not in ("GUIDED", "ALT_HOLD"):
             rospy.logwarn_throttle(5, "Waiting for GUIDED mode, or Depth Hold mode...")
             return
-        if not self.current_state.armed:
+        if not state.armed:
             rospy.logwarn_throttle(5, "Waiting for arming...")
             return
         
-        # 2. 超时检查
-        now = rospy.Time.now()
-        
-        # 速度超时：超过1秒未更新则置零
-        if (now - self.last_vel_time).to_sec() > self.timeout:
-            self.target_vx = 0.0
-            self.target_vy = 0.0
-            self.target_vz = 0.0
-            rospy.logwarn_throttle(5, "Velocity command timeout! Setting velocity to zero.")
-        
-        # 偏航角：即使超时也保持最后一次接收的值，不做额外处理
+        velocity = self.velocity_sample
+        yaw = self.yaw_sample
+        valid_velocity = velocity is not None and now - velocity[0] <= self.timeout
+        vx, vy, vz = velocity[1] if valid_velocity else (0.0, 0.0, 0.0)
+        if not valid_velocity:
+            rospy.logwarn_throttle(5, "Velocity command missing, stale or invalid; commanding zero")
 
         # 3. 构建并发布速度指令 (SET_POSITION_TARGET_LOCAL_NED)
         vel_msg = PositionTarget()
@@ -160,11 +128,13 @@ class CombinedPlanner:
                              PositionTarget.IGNORE_YAW |
                              PositionTarget.IGNORE_YAW_RATE)
         
-        vel_msg.velocity.x = self.target_vx
-        vel_msg.velocity.y = self.target_vy
-        vel_msg.velocity.z = self.target_vz
+        vel_msg.velocity.x = vx
+        vel_msg.velocity.y = vy
+        vel_msg.velocity.z = vz
         self.vel_pub.publish(vel_msg)
 
+        if not valid_velocity or yaw is None or now - yaw[0] > self.timeout:
+            return
         # 4. 构建并发布偏航指令 (SET_ATTITUDE_TARGET)
         att_msg = AttitudeTarget()
         att_msg.header.stamp = rospy.Time.now()
@@ -174,13 +144,13 @@ class CombinedPlanner:
                              AttitudeTarget.IGNORE_ROLL_RATE)
         
         att_msg.body_rate = Vector3(0.0, 0.0, 0.0)
-        quat = tf.transformations.quaternion_from_euler(0, 0, self.target_yaw)
+        quat = tf.transformations.quaternion_from_euler(0, 0, yaw[1])
         att_msg.orientation = Quaternion(*quat)
         att_msg.thrust = 0.0
         
         self.att_pub.publish(att_msg)
 
-        rospy.loginfo_throttle(2, f"CMD: V_body=({self.target_vx:.2f}, {self.target_vy:.2f}, {self.target_vz:.2f}), Yaw={self.target_yaw:.2f}")
+        rospy.loginfo_throttle(2, "CMD: V_body=(%.2f, %.2f, %.2f), yaw=%.2f", vx, vy, vz, yaw[1])
 
     def run(self):
         """

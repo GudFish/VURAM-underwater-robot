@@ -26,13 +26,17 @@ class SonarObstacleAvoidance:
 
     def _cb(self, msg):
         data = msg.data
-        count = int(round(data[0])) if data else 0
+        if not data or not math.isfinite(data[0]):
+            self._items = []
+            self._stamp = None
+            return
+        count = min(max(0, round(data[0])), (len(data) - 1) // 5)
         items = []
-        for idx in range(max(0, count)):
+        for idx in range(count):
             base = 1 + idx * 5
-            if base + 5 > len(data):
-                break
             rng, bearing, radius, confidence = map(float, data[base:base + 4])
+            if not all(map(math.isfinite, (rng, bearing, radius, confidence))):
+                continue
             # 置信度门控：滤除弱杂波回波，避免密集场景下过度保守
             if 0.0 < rng <= self.max_range and confidence >= self.min_confidence:
                 items.append((rng, bearing, max(radius, 0.05), min(confidence, 1.0)))

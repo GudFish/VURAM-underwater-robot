@@ -74,6 +74,28 @@ def test_tracking_default_range_and_custom_aperture():
         assert params[f'/{node}/sonar_fov_deg'] == 120.
 
 
+@pytest.mark.parametrize('entry, method, backend, mapping', [
+    ('target_tracking_simulation.launch', 'proposed', 'raytrace', False),
+    ('target_tracking_simulation_mapping.launch', 'proposed', 'raytrace', True),
+    ('target_tracking_simulation_mapping.launch', 'b2_ce_nmpc', 'raytrace', True),
+    ('target_tracking_simulation_mapping.launch', 'b1_bearing_only', 'raytrace', False),
+    ('target_tracking_simulation_mapping.launch', 'proposed', 'legacy', False),
+])
+def test_simulation_mapping_wrapper_preserves_defaults_and_forwards_options(entry, method, backend, mapping):
+    launch = SCRIPTS.parents[1] / 'sub_planning/launch' / entry
+    params, config = load_launch_parameters(
+        launch, [f'method:={method}', f'sonar_backend:={backend}', 'show_rviz:=false',
+                 'mapping_max_pose_gap:=0.4', 'sonar_range:=10'])
+    assert sum(node.type == 'fls_mapping_node.py' for node in config.nodes) == int(mapping)
+    assert sum(node.name == 'mavros' for node in config.nodes) == 1
+    expected_url = 'udp://127.0.0.1:14551@' if 'mapping' in entry else 'udp://127.0.0.1:14551@14555'
+    assert params['/mavros/fcu_url'] == expected_url
+    if mapping:
+        assert params['/fls_mapping/max_pose_gap'] == .4
+    if method != 'b1_bearing_only':
+        assert params['/forward_sonar_sim/max_range'] == 10.
+
+
 @pytest.mark.parametrize('distance', [5., 10., 15., 30.])
 def test_compare_launch_does_not_force_a_ten_meter_grid(distance):
     launch = SCRIPTS.parent / 'launch/bhq750d_compare.launch'

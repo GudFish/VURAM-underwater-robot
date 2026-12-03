@@ -206,10 +206,7 @@ catkin_install_python(PROGRAMS
 # )
 
 ## Mark other files for installation (e.g. launch and bag files, etc.)
-install(FILES launch/forward_sonar_mapping.launch launch/target_tracking_simulation_mapping.launch
-  DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/launch)
-install(FILES config/target_tracking_mapping.rviz
-  DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/config)
+install(DIRECTORY launch config DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
 # install(FILES
 #   # myfile1
 #   # myfile2

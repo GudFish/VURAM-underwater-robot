@@ -46,7 +46,7 @@ def goal(x, y, frame='map'):
 def test_goal_reference_uses_current_depth_and_world_velocity_then_holds_endpoint(planner):
     node, clock = planner
     node._goal_cb(goal(7., 8.))
-    trajectory = node._traj
+    trajectory = node._plan[0]
     node._tick(None)
     msg = node.ref_pub.publish.call_args.args[0]
     assert msg.header.frame_id == 'map'
@@ -66,13 +66,13 @@ def test_goal_reference_uses_current_depth_and_world_velocity_then_holds_endpoin
 def test_new_goal_replans_from_latest_measured_pose_instead_of_old_endpoint(planner):
     node, clock = planner
     node._goal_cb(goal(7., 8.))
-    old = node._traj
+    old = node._plan[0]
     clock.now += 1.
     node._odom_msg.pose.pose.position.x = 2.5
     node._goal_cb(goal(-3., 5.))
-    assert node._traj is not old
-    np.testing.assert_array_equal(node._traj.eval(0.)[0], [2.5, 3., -4.])
-    np.testing.assert_array_equal(node._traj.goal_pos, [-3., 5., -4.])
+    assert node._plan[0] is not old
+    np.testing.assert_array_equal(node._plan[0].eval(0.)[0], [2.5, 3., -4.])
+    np.testing.assert_array_equal(node._plan[0].goal_pos, [-3., 5., -4.])
 
 
 def test_hold_anchor_is_fixed_and_wrong_frame_goals_do_not_replace_it(planner):
@@ -81,7 +81,7 @@ def test_hold_anchor_is_fixed_and_wrong_frame_goals_do_not_replace_it(planner):
     node._tick(None)
     assert node.ref_pub.publish.call_args.args[0].pose.pose.position.x == 2.
     node._goal_cb(goal(7., 8., 'odom'))
-    assert node._traj is None
+    assert node._plan is None
     module.rospy.logwarn.assert_called_once()
 
 
@@ -94,3 +94,16 @@ def test_disabling_visualization_does_not_disable_reference_generation(planner):
     node._tick(None)
     node.viz_pub.publish.assert_not_called()
     node.ref_pub.publish.assert_called_once()
+
+
+@pytest.mark.parametrize('twist_in_world', [True, False])
+def test_plan_holds_depth_for_entire_route_when_vehicle_has_vertical_velocity(planner, twist_in_world):
+    node, _ = planner
+    node.twist_in_world = twist_in_world
+    node._odom_msg.twist.twist.linear.z = -.3
+    node._goal_cb(goal(5., 3.))
+    trajectory = node._plan[0]
+    for time in np.linspace(0., trajectory.T, 20):
+        pos, _, vel, _ = trajectory.eval(time)
+        assert pos[2] == pytest.approx(-4.)
+        assert vel[2] == pytest.approx(0.)

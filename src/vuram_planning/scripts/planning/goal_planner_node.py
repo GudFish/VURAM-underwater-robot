@@ -53,8 +53,7 @@ class GoalPlannerNode(object):
 
         # ---- 状态 ----
         self._odom_msg = None
-        self._traj = None
-        self._traj_t0 = None
+        self._plan = None
         self._viz_ma = MarkerArray()
         # 未设目标时的保持参考锚点：固定在首个 odom 位姿上（不跟随 odom
         # 漂移——否则 e_pos 恒为零，策略永远没有回拉力，车辆随波漂走）
@@ -71,9 +70,9 @@ class GoalPlannerNode(object):
 
         # ---- 定时器 ----
         self.tick_timer = rospy.Timer(rospy.Duration(1.0 / self.publish_rate),
-                                      self._tick)
+                                      self._tick, reset=True)
         self.viz_timer = rospy.Timer(rospy.Duration(1.0 / self.viz_rate),
-                                     self._viz_tick)
+                                     self._viz_tick, reset=True)
 
     # ------------------------------------------------------------------
     # 回调
@@ -81,17 +80,24 @@ class GoalPlannerNode(object):
 
     def _odom_cb(self, msg):
         """缓存最新里程计；首个 odom 同时锁定保持参考锚点。"""
-        self._odom_msg = msg
+        p = msg.pose.pose.position
+        q = msg.pose.pose.orientation
+        v = msg.twist.twist.linear
+        pos = np.array([p.x, p.y, p.z])
+        quat = np.array([q.x, q.y, q.z, q.w])
+        if (not np.isfinite([*pos, *quat, v.x, v.y, v.z]).all()
+                or not 0.5 <= np.linalg.norm(quat) <= 1.5):
+            self._odom_msg = None
+            rospy.logwarn_throttle(2., 'invalid odometry for goal planning')
+            return
         if self._hold_pose is None:
-            p = msg.pose.pose.position
-            q = msg.pose.pose.orientation
-            self._hold_pose = (
-                np.array([p.x, p.y, p.z]),
-                np.array([q.x, q.y, q.z, q.w]))
+            self._hold_pose = (pos, quat)
+        self._odom_msg = msg
 
     def _goal_cb(self, msg):
         """新目标：从当前位姿+速度无缝重规划（eval(0) = 当前状态）。"""
-        if self._odom_msg is None:
+        odom = self._odom_msg
+        if odom is None:
             rospy.logwarn('goal received before first odom; ignored')
             return
         if msg.header.frame_id != self.viz_frame_id:
@@ -101,7 +107,6 @@ class GoalPlannerNode(object):
         if not np.isfinite([msg.pose.position.x, msg.pose.position.y]).all():
             rospy.logwarn('nonfinite goal position; ignored')
             return
-        odom = self._odom_msg
         pos = np.array([odom.pose.pose.position.x,
                         odom.pose.pose.position.y,
                         odom.pose.pose.position.z])
@@ -115,25 +120,26 @@ class GoalPlannerNode(object):
         else:
             R = tf_trans.quaternion_matrix([q.x, q.y, q.z, q.w])[:3, :3]
             v_world = R @ v_body
+        v_world[2] = 0.0
 
         # 2D 目标：z 保持规划时刻的当前深度（忽略目标 z）
         goal_pos = np.array([msg.pose.position.x,
                              msg.pose.position.y,
                              pos[2]])
-        self._traj = make_trajectory(
+        trajectory = make_trajectory(
             pos, v_world, goal_pos, start_yaw,
             v_des=self.desired_speed,
             t_min=self.min_duration, t_max=self.max_duration,
             hold_dist=self.hold_dist)
-        self._traj_t0 = rospy.Time.now()
-        self._build_viz()
+        self._plan = (trajectory, rospy.Time.now())
         if self.enable_viz:
+            self._build_viz(trajectory)
             self.viz_pub.publish(self._viz_ma)
         rospy.loginfo('new goal (%.2f, %.2f): dist=%.2f m, T=%.2f s, '
                       'start speed=%.2f m/s',
                       goal_pos[0], goal_pos[1],
                       float(np.linalg.norm(goal_pos - pos)),
-                      self._traj.T,
+                      trajectory.T,
                       float(np.linalg.norm(v_world)))
 
     # ------------------------------------------------------------------
@@ -148,7 +154,8 @@ class GoalPlannerNode(object):
         msg.header.stamp = rospy.Time.now()
         msg.header.frame_id = self.viz_frame_id
 
-        if self._traj is None:
+        plan = self._plan
+        if plan is None:
             # 尚无目标：保持参考 = 锚定位姿（首个 odom 处，固定不动）+ 零速度
             # （若回显当前 odom，参考会跟着车辆漂移，e_pos 恒零、无回拉力）
             hp_pos, hp_quat = self._hold_pose
@@ -161,8 +168,9 @@ class GoalPlannerNode(object):
             msg.pose.pose.orientation.w = hp_quat[3]
             # twist 全零（保持）
         else:
-            t = (rospy.Time.now() - self._traj_t0).to_sec()
-            pos, rpy, vel, w_z = self._traj.eval(t)
+            trajectory, started = plan
+            t = (msg.header.stamp - started).to_sec()
+            pos, rpy, vel, w_z = trajectory.eval(t)
             msg.pose.pose.position.x = pos[0]
             msg.pose.pose.position.y = pos[1]
             msg.pose.pose.position.z = pos[2]
@@ -181,7 +189,7 @@ class GoalPlannerNode(object):
     # 可视化
     # ------------------------------------------------------------------
 
-    def _build_viz(self):
+    def _build_viz(self, trajectory):
         """重建路径/目标 marker（轨迹变化时调用）。"""
         ma = MarkerArray()
         path = Marker()
@@ -196,7 +204,7 @@ class GoalPlannerNode(object):
         path.pose.orientation.w = 1.0
         path.color.r, path.color.g, path.color.b, path.color.a = \
             0.1, 0.8, 0.9, 0.9
-        for p in self._traj.sample_positions(self.path_sample_dt):
+        for p in trajectory.sample_positions(self.path_sample_dt):
             pt = Point()
             pt.x, pt.y, pt.z = p[0], p[1], p[2]
             path.points.append(pt)
@@ -211,19 +219,18 @@ class GoalPlannerNode(object):
         goal_marker.action = Marker.ADD
         goal_marker.scale.x = goal_marker.scale.y = goal_marker.scale.z = 0.25
         goal_marker.pose.orientation.w = 1.0
-        goal_marker.pose.position.x = self._traj.goal_pos[0]
-        goal_marker.pose.position.y = self._traj.goal_pos[1]
-        goal_marker.pose.position.z = self._traj.goal_pos[2]
+        goal_marker.pose.position.x = trajectory.goal_pos[0]
+        goal_marker.pose.position.y = trajectory.goal_pos[1]
+        goal_marker.pose.position.z = trajectory.goal_pos[2]
         goal_marker.color.r, goal_marker.color.g, goal_marker.color.b, \
             goal_marker.color.a = 1.0, 0.9, 0.1, 0.8
         ma.markers.append(goal_marker)
         self._viz_ma = ma
 
     def _viz_tick(self, _event):
-        if self.enable_viz and self._traj is not None and self._viz_ma.markers:
-            self._viz_ma.markers[0].header.stamp = rospy.Time.now()
-            self._viz_ma.markers[1].header.stamp = rospy.Time.now()
-            self.viz_pub.publish(self._viz_ma)
+        markers = self._viz_ma
+        if self.enable_viz and markers.markers:
+            self.viz_pub.publish(markers)
 
 
 if __name__ == '__main__':

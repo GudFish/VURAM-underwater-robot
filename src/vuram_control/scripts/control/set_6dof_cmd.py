@@ -58,7 +58,10 @@ RC_CHANNELS_OVERRIDE 原样发送给飞控，由 ArduSub 的 MANUAL 模式混控
       "data: [1500.0, 1500.0, 1500.0, 1500.0, 1550.0, 1500.0]"
 """
 
+import math
 import sys
+import threading
+import time
 from pathlib import Path
 
 SCRIPT_ROOT = Path(__file__).resolve().parents[1]
@@ -105,6 +108,7 @@ class SixDofCmdNode:
         self.watchdog_timeout = float(rospy.get_param('~watchdog_timeout', 1.0))
         self.mode = rospy.get_param('~mode', 'MANUAL')
         self.arm_vehicle = rospy.get_param('~arm_vehicle', False)
+        self.state_timeout = 3.0
         # 飞控参数自动配置总开关：参数持久化在飞控中，首次成功设置后
         # 可置 false 跳过（如已在 QGC 中手动改好 SYSID_MYGCS 与 SERVOx_FUNCTION）
         self.setup_fc_params = rospy.get_param('~setup_fc_params', True)
@@ -138,17 +142,28 @@ class SixDofCmdNode:
             rospy.logfatal("num_channels=%d 超出 ArduSub 6 自由度通道范围 [1, 6]",
                            self.num_channels)
             sys.exit(1)
+        if not (all(math.isfinite(value) for value in (
+                self.neutral_pwm, self.pwm_min, self.pwm_max, self.send_rate, self.watchdog_timeout,
+                self.param_wait_timeout, self.param_settle_delay, self.param_probe_interval))
+                and 0 < self.pwm_min < self.neutral_pwm < self.pwm_max < RC_CHANNEL_IGNORE
+                and self.send_rate > 0 and self.watchdog_timeout > 0
+                and self.param_wait_timeout > 0 and self.param_settle_delay >= 0
+                and self.param_probe_interval > 0):
+            rospy.logfatal("Invalid RC bridge PWM limits, update rate or startup timing")
+            sys.exit(1)
 
         # ---- 状态变量 ----
+        self.lock = threading.Lock()
         self.current_state = State()
+        self.state_received = None
         self.enabled = True
-        self.target_cmd = [self.neutral_pwm] * self.num_channels
-        self.last_cmd_time = rospy.Time.now()
-        self.cmd_received = False
+        self.ready = False
+        self.stopping = False
+        self.accept_commands_after = time.monotonic()
+        self._clear_command()
 
         # ---- 订阅 / 发布 / 服务 ----
-        self.state_sub = rospy.Subscriber(self.state_topic, State, self.state_cb)
-        self.cmd_sub = rospy.Subscriber(self.cmd_topic, Float64MultiArray, self.cmd_cb)
+        self.state_sub = rospy.Subscriber(self.state_topic, State, self.state_cb, queue_size=1)
         self.cmd_out_pub = rospy.Publisher(self.cmd_out_topic, Float64MultiArray, queue_size=1)
         self.override_pub = rospy.Publisher(self.override_topic, OverrideRCIn, queue_size=1)
         self.enabled_topic = rospy.get_param('~enabled_topic', self.cmd_topic + '/enabled')
@@ -160,9 +175,13 @@ class SixDofCmdNode:
         self.ready_topic = rospy.get_param('~ready_topic', self.cmd_topic + '/ready')
         self.ready_pub = rospy.Publisher(self.ready_topic, Bool, queue_size=1,
                                          latch=True)
+        self.cmd_sub = rospy.Subscriber(self.cmd_topic, Float64MultiArray, self.cmd_cb, queue_size=1)
+        rospy.on_shutdown(self._stop)
 
         # ---- 等待 MAVROS 连接与所需服务就绪 ----
-        self._wait_for_mavros()
+        if not self._wait_for_mavros():
+            self.ready_pub.publish(Bool(data=False))
+            return
 
         self.param_get_srv = rospy.ServiceProxy(self.param_get_service, ParamGet, persistent=True)
         self.param_set_srv = rospy.ServiceProxy(self.param_set_service, ParamSet, persistent=True)
@@ -172,17 +191,20 @@ class SixDofCmdNode:
         # ---- 启动前的飞控配置 ----
         setup_ok = self._setup_fc_params()
         self._check_fc_failsafes()
-        self._set_mode()
-        if self.arm_vehicle:
+        ready = setup_ok and self._confirm_mode()
+        with self.lock:
+            can_arm = ready and not self.stopping and self._fc_in_mode(time.monotonic())
+        if can_arm and self.arm_vehicle and not rospy.is_shutdown():
             self._arm()
         if not self.current_state.armed:
             rospy.logwarn("Vehicle is not armed. ArduSub will ignore RC commands "
                           "until armed (arm via RC switch or /mavros/cmd/arming).")
 
         # ---- 控制定时器与退出钩子 ----
-        period = 1.0 / max(self.send_rate, 1e-3)
-        self.timer = rospy.Timer(rospy.Duration(period), self.control_loop)
-        rospy.on_shutdown(self._publish_neutral)
+        with self.lock:
+            self.ready = ready and not self.stopping
+            self.accept_commands_after = time.monotonic()
+        self.timer = rospy.Timer(rospy.Duration(1.0 / self.send_rate), self.control_loop, reset=True)
 
         rospy.loginfo("Thruster command node ready: %d channels at %.1f Hz, "
                       "PWM input [%.0f, %.0f] us, neutral %.0f us, mode %s",
@@ -193,8 +215,8 @@ class SixDofCmdNode:
                                 for i in range(1, self.num_channels + 1)))
 
         # ---- 发布就绪信号（latch）：配置失败时发布 False，上层应保持等待 ----
-        self.ready_pub.publish(Bool(data=bool(setup_ok)))
-        rospy.loginfo("Published ready=%s on %s", bool(setup_ok), self.ready_topic)
+        self.ready_pub.publish(Bool(data=self.ready))
+        rospy.loginfo("Published ready=%s on %s", self.ready, self.ready_topic)
 
     # ------------------------------------------------------------------
     # 启动配置
@@ -206,8 +228,8 @@ class SixDofCmdNode:
         输入：无显式参数；依赖 current_state 与 MAVROS 服务状态。
         输出：无显式返回；连接与服务全部就绪后返回。
         """
-        rate = rospy.Rate(1.0)
-        while not rospy.is_shutdown():
+        deadline = time.monotonic() + self.param_wait_timeout
+        while not rospy.is_shutdown() and time.monotonic() < deadline:
             if self.current_state.connected:
                 try:
                     rospy.wait_for_service(self.param_get_service, timeout=1.0)
@@ -215,12 +237,14 @@ class SixDofCmdNode:
                     rospy.wait_for_service(self.arming_service, timeout=1.0)
                     rospy.wait_for_service(self.set_mode_service, timeout=1.0)
                     rospy.loginfo("MAVROS connected, services ready")
-                    return
+                    return True
                 except rospy.ROSException:
                     rospy.loginfo_throttle(5, "Waiting for MAVROS services...")
             else:
                 rospy.loginfo_throttle(5, "Waiting for FC connection...")
-            rate.sleep()
+            time.sleep(.2)
+        rospy.logerr("MAVROS connection or services unavailable during bridge startup")
+        return False
 
     def _param_get_int(self, param_id):
         """
@@ -245,6 +269,8 @@ class SixDofCmdNode:
         输出：设置成功返回 True，失败返回 False。
         """
         for _ in range(3):
+            if rospy.is_shutdown():
+                return False
             try:
                 resp = self.param_set_srv(param_id=param_id,
                                           value=ParamValue(integer=value))
@@ -252,7 +278,7 @@ class SixDofCmdNode:
                     return True
             except rospy.ServiceException:
                 pass
-            rospy.sleep(1.0)
+            time.sleep(1.0)
         return False
 
     def _param_get_float(self, param_id):
@@ -276,6 +302,8 @@ class SixDofCmdNode:
         输出：设置成功返回 True，失败返回 False。
         """
         for _ in range(3):
+            if rospy.is_shutdown():
+                return False
             try:
                 resp = self.param_set_srv(param_id=param_id,
                                           value=ParamValue(real=value))
@@ -283,7 +311,7 @@ class SixDofCmdNode:
                     return True
             except rospy.ServiceException:
                 pass
-            rospy.sleep(1.0)
+            time.sleep(1.0)
         return False
 
     def _set_acro_yaw_p(self):
@@ -294,17 +322,18 @@ class SixDofCmdNode:
         输入：无显式参数；依赖 acro_yaw_p、param_wait_timeout、param_probe_interval。
         输出：无显式返回；打印设置结果。
         """
-        start = rospy.Time.now()
+        start = time.monotonic()
         while not rospy.is_shutdown() and \
-                (rospy.Time.now() - start).to_sec() < self.param_wait_timeout:
+                (time.monotonic() - start) < self.param_wait_timeout:
             if self._param_get_float("ACRO_YAW_P") is not None:
                 break
-            rospy.sleep(self.param_probe_interval)
+            time.sleep(self.param_probe_interval)
         if self._set_param_float("ACRO_YAW_P", self.acro_yaw_p):
             rospy.loginfo("Set ACRO_YAW_P = %.2f (yaw channel 1:1, no 0.75 scaling)",
                           self.acro_yaw_p)
-        else:
-            rospy.logwarn("Failed to set ACRO_YAW_P = %.2f", self.acro_yaw_p)
+            return True
+        rospy.logwarn("Failed to set ACRO_YAW_P = %.2f", self.acro_yaw_p)
+        return False
 
     def _wait_and_set_params(self, targets):
         """
@@ -314,19 +343,19 @@ class SixDofCmdNode:
               若同时开着 QGC，QGC 可能独占参数流导致 MAVROS 一直收不完，
               需关闭 QGC 后重试。
         输入：targets 为 {参数名: 目标整型值} 字典。
-        输出：全部设置成功返回 True，超时返回 False（节点继续运行但可能不受控）。
+        输出：全部设置成功返回 True，超时返回 False，禁止推进指令。
         """
         ids = list(targets)
         rospy.loginfo("Waiting for MAVROS parameter list, then setting %s ...",
                       ", ".join("%s=%d" % (k, v) for k, v in targets.items()))
-        start = rospy.Time.now()
+        start = time.monotonic()
 
         def _elapsed():
-            return (rospy.Time.now() - start).to_sec()
+            return (time.monotonic() - start)
 
         # 阶段零：静默等待参数表下载（MAVROS 收到 AUTOPILOT_VERSION 后
         # 会重新拉取一次参数表，此期间 param/get 会被拒绝并记 ERROR 日志）
-        rospy.sleep(self.param_settle_delay)
+        time.sleep(min(self.param_settle_delay, self.param_wait_timeout))
 
         # 阶段一：只探测第一个参数（金丝雀），等参数表下载完成。
         # 避免对每个参数轮询触发 MAVROS 刷屏（Unknown parameter to get）
@@ -334,7 +363,7 @@ class SixDofCmdNode:
         while not rospy.is_shutdown() and _elapsed() < self.param_wait_timeout:
             if self._param_get_int(canary) is not None:
                 break
-            rospy.sleep(self.param_probe_interval)
+            time.sleep(self.param_probe_interval)
 
         # 阶段二：逐个确认/设置所有目标参数
         done = set()
@@ -361,7 +390,7 @@ class SixDofCmdNode:
             if len(done) != shown_progress:
                 rospy.loginfo("Parameter setup progress: %d/%d", len(done), len(ids))
                 shown_progress = len(done)
-            rospy.sleep(1.0)
+            time.sleep(1.0)
         rospy.logerr(
             "Failed to set %s within %.0f s. Close QGC (it can monopolize the "
             "parameter stream) and restart this node to retry.",
@@ -399,7 +428,7 @@ class SixDofCmdNode:
             if not self._wait_and_set_params(targets):
                 return False
         if self.acro_yaw_p > 0:
-            self._set_acro_yaw_p()
+            return self._set_acro_yaw_p()
         return True
 
     def _check_fc_failsafes(self):
@@ -420,20 +449,29 @@ class SixDofCmdNode:
             rospy.logwarn("FS_PILOT_INPUT=0 (disabled): if this node dies, the FC "
                           "will NOT auto-disarm. Consider setting FS_PILOT_INPUT=2.")
 
-    def _set_mode(self):
-        """
-        功能：切换飞控到 ~mode 模式（默认 MANUAL，RC override 仅在此模式生效）。
-        输入：无显式参数；依赖 set_mode 服务。
-        输出：无显式返回；打印切换结果。
-        """
+    def _confirm_mode(self):
+        """The service only confirms that MAVROS sent the request."""
+        with self.lock:
+            if self._fc_in_mode(time.monotonic()):
+                return True
+        if rospy.is_shutdown():
+            return False
         try:
             resp = self.set_mode_srv(base_mode=0, custom_mode=self.mode)
-            if resp.mode_sent:
-                rospy.loginfo("Mode set to %s", self.mode)
-            else:
+            if not resp.mode_sent:
                 rospy.logwarn("Failed to set mode %s", self.mode)
+                return False
         except rospy.ServiceException as e:
             rospy.logwarn("set_mode failed: %s", e)
+            return False
+        deadline = time.monotonic() + self.state_timeout
+        while not rospy.is_shutdown() and time.monotonic() < deadline:
+            with self.lock:
+                if self._fc_in_mode(time.monotonic()):
+                    return True
+            time.sleep(.05)
+        rospy.logerr("FC did not confirm mode %s; RC output stays inhibited", self.mode)
+        return False
 
     def _arm(self):
         """
@@ -456,39 +494,71 @@ class SixDofCmdNode:
 
     def state_cb(self, msg):
         """缓存飞控连接/模式/解锁状态。"""
-        self.current_state = msg
+        with self.lock:
+            now = time.monotonic()
+            if (not self._can_drive(now) or not msg.connected
+                    or not msg.armed or msg.mode != self.mode):
+                self._clear_command()
+                self.accept_commands_after = now
+            self.current_state = msg
+            self.state_received = now
+
+    def _clear_command(self):
+        self.target_cmd = [self.neutral_pwm] * self.num_channels
+        self.last_cmd_time = None
+
+    def _fc_in_mode(self, now):
+        return (self.state_received is not None and now - self.state_received <= self.state_timeout
+                and self.current_state.connected and self.current_state.mode == self.mode)
+
+    def _can_drive(self, now):
+        return (self.ready and self.enabled and not self.stopping
+                and self._fc_in_mode(now) and self.current_state.armed)
 
     def cmd_cb(self, msg):
         """
         功能：接收 6 通道 RC PWM 指令（µs），更新目标输出并刷新看门狗时间戳。
         输入：Float64MultiArray，长度为通道数（不足补中立值，超出截断），
               值域 [pwm_min, pwm_max]，1500 为中立。
-        输出：无显式返回；更新 target_cmd、last_cmd_time、cmd_received。
+        输出：无显式返回；更新目标及最后有效命令时间。
         """
-        if len(msg.data) < self.num_channels:
-            rospy.logwarn_throttle(5, "cmd has %d values, expected %d; "
-                                  "padding with neutral",
-                                  len(msg.data), self.num_channels)
-        cmd = list(msg.data[:self.num_channels])
-        cmd += [self.neutral_pwm] * (self.num_channels - len(cmd))
-        self.target_cmd = [self._clamp(v) for v in cmd]
-        self.last_cmd_time = rospy.Time.now()
-        self.cmd_received = True
+        received = time.monotonic()
+        with self.lock:
+            now = time.monotonic()
+            if (received < self.accept_commands_after or now - received > self.watchdog_timeout
+                    or not self._can_drive(now)):
+                return
+            if not all(map(math.isfinite, msg.data)):
+                rospy.logerr_throttle(2, "Non-finite RC command rejected; holding neutral")
+                self._clear_command()
+                self._publish_neutral()
+                return
+            if len(msg.data) < self.num_channels:
+                rospy.logwarn_throttle(5, "cmd has %d values, expected %d; padding with neutral",
+                                       len(msg.data), self.num_channels)
+            cmd = list(msg.data[:self.num_channels])
+            cmd += [self.neutral_pwm] * (self.num_channels - len(cmd))
+            self.target_cmd = [self._clamp(v) for v in cmd]
+            self.last_cmd_time = received
 
     def enable_cb(self, req):
         """
         功能：使能/禁用节点输出；禁用即急停，持续输出零指令（不停发，以维持
               飞控 FS_PILOT_INPUT 计时器，避免误触发 disarm）。
         输入：SetBool 请求，data=True 使能 / False 禁用。
-        输出：SetBoolResponse，恒为 success=True。
+        输出：SetBoolResponse。
         """
-        self.enabled = req.data
-        self.enabled_pub.publish(Bool(data=self.enabled))
-        if self.enabled:
-            rospy.loginfo("Output enabled")
-        else:
-            self._publish_neutral()
-            rospy.logwarn("Output DISABLED: holding neutral on all channels")
+        with self.lock:
+            if self.stopping:
+                return SetBoolResponse(success=False, message="RC bridge is shutting down")
+            if not req.data or self.enabled != req.data:
+                self._clear_command()
+                self.accept_commands_after = time.monotonic()
+            self.enabled = req.data
+            if not self.enabled and self.ready and self._fc_in_mode(time.monotonic()):
+                self._publish_neutral()
+            self.enabled_pub.publish(Bool(data=self.enabled))
+        rospy.loginfo("RC output %s", "enabled; accepts fresh commands" if req.data else "disabled")
         return SetBoolResponse(success=True, message="")
 
     # ------------------------------------------------------------------
@@ -501,31 +571,28 @@ class SixDofCmdNode:
         输入：定时器事件；依赖 target_cmd、enabled 与飞控连接状态。
         输出：无显式返回；发布 /mavros/rc/override 与 ~cmd_out_topic 回显。
         """
-        if not self.current_state.connected:
-            rospy.logwarn_throttle(5, "FC not connected; override not sent")
-            return
-        if self.current_state.mode != self.mode:
-            rospy.logwarn_throttle(5, "FC mode is %s, not %s; RC override is ignored "
-                                   "in this mode", self.current_state.mode, self.mode)
-        if not self.current_state.armed:
-            rospy.logwarn_throttle(5, "Vehicle not armed; FC will ignore RC commands "
-                                   "until armed")
+        with self.lock:
+            now = time.monotonic()
+            if self.stopping or not self.ready or not self._fc_in_mode(now):
+                self._clear_command()
+                rospy.logwarn_throttle(5, "RC override inhibited: waiting for a fresh FC state in %s",
+                                       self.mode)
+                return
+            if not self.enabled or not self.current_state.armed:
+                self._clear_command()
+            if self.last_cmd_time is not None and now - self.last_cmd_time > self.watchdog_timeout:
+                rospy.logwarn_throttle(5, "Command timeout (%.1f s): holding neutral",
+                                       self.watchdog_timeout)
+                self._clear_command()
+            self._publish_override(self.target_cmd)
+            self.cmd_out_pub.publish(Float64MultiArray(data=self.target_cmd))
 
-        # 看门狗：超时未收到新指令 → 全部输出中立值
-        if self.cmd_received and \
-                (rospy.Time.now() - self.last_cmd_time).to_sec() > self.watchdog_timeout:
-            rospy.logwarn_throttle(5, "Command timeout (%.1f s): holding neutral",
-                                   self.watchdog_timeout)
-            self.target_cmd = [self.neutral_pwm] * self.num_channels
-            self.cmd_received = False
-
-        cmd_out = self.target_cmd if self.enabled else \
-            [self.neutral_pwm] * self.num_channels
-        self._publish_override(cmd_out)
-
-        out_msg = Float64MultiArray()
-        out_msg.data = cmd_out
-        self.cmd_out_pub.publish(out_msg)
+    def _stop(self):
+        with self.lock:
+            self.stopping = True
+            self._clear_command()
+            if self.ready and self._fc_in_mode(time.monotonic()):
+                self._publish_neutral()
 
     def _publish_override(self, pwm_list):
         """
@@ -544,7 +611,6 @@ class SixDofCmdNode:
         if not hasattr(self, 'override_pub'):
             return
         self._publish_override([self.neutral_pwm] * self.num_channels)
-        rospy.logwarn("All channels set to neutral (%d us)", int(self.neutral_pwm))
 
     def _clamp(self, pwm):
         """将通道 PWM 钳位到 [pwm_min, pwm_max]。"""

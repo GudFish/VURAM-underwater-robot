@@ -20,7 +20,7 @@ from std_msgs.msg import Float32
 SCRIPT_ROOT = Path(__file__).resolve().parents[1]
 if str(SCRIPT_ROOT) not in sys.path:
     sys.path.insert(0, str(SCRIPT_ROOT))
-from utils.sonar_obstacle_avoidance import SonarObstacleAvoidance
+from planners.sonar_obstacle_avoidance import SonarObstacleAvoidance
 
 
 def wrap_pi(angle):

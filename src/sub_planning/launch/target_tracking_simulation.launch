@@ -13,6 +13,7 @@
    target_tracking_simulation.launch
    统一仿真实验入口：通过 method 参数切换不同跟踪方法。
    所有方法共享相同的传感、估计与可视化链路，仅替换规划器节点。
+   使用现有原始声呐和里程计并行建图，地图只作为 RViz 显示层。
 
    用法示例：
      roslaunch sub_planning target_tracking_simulation.launch method:=proposed random_seed:=42
@@ -57,6 +58,12 @@
   <arg name="forward_sonar_debug_window" default="true"/>
   <!-- show_rviz: RViz 可视化（批量实验设为 false，节省内存/GPU，避免长时间批量运行卡死系统） -->
   <arg name="show_rviz" default="true"/>
+  <arg name="fcu_url" default="udp://127.0.0.1:14551@14555"/>
+  <arg name="sonar_mapping" default="false" doc="并行发布占据地图，使用 raytrace 原始声呐"/>
+  <arg name="mapping_config" default="" doc="留空时使用 fls_mapping 自带配置"/>
+  <arg name="mapping_max_pose_gap" default="0.30"/>
+  <arg name="_mapping_active"
+       value="$(eval arg('sonar_mapping') and arg('forward_sonar') and arg('sonar_backend') == 'raytrace' and arg('method') != 'b1_bearing_only')"/>
 
   <!-- ====================================================================
    ██████  共享链路：所有方法使用完全相同的传感与估计管道  ██████
@@ -69,7 +76,12 @@
     <arg name="depth_mux" value="True"/>
     <arg name="input_vel_topic" value="/target_velocity_xy"/>
     <arg name="output_vel_topic" value="/target_velocity"/>
-    <arg name="show_rviz" value="$(arg show_rviz)"/>
+    <arg name="show_rviz" value="$(eval arg('show_rviz') and not arg('_mapping_active'))"/>
+    <arg name="fcu_url" value="$(arg fcu_url)"/>
+  </include>
+
+  <include if="$(eval arg('show_rviz') and arg('_mapping_active'))" file="$(find vuram_control)/launch/rviz.launch">
+    <arg name="display_config" value="$(find sub_planning)/config/target_tracking_mapping.rviz"/>
   </include>
 
   <!-- ==================== 1.5. 自动 ARM 节点 ==================== -->
@@ -106,6 +118,14 @@
     <arg name="fov_deg" value="$(arg sonar_fov_deg)"/>
     <arg name="show_window" value="$(arg forward_sonar_window)"/>
     <arg name="random_seed" value="$(arg random_seed)"/>
+  </include>
+
+  <!-- 并行建图复用当前 raytrace 原始声呐，输出仅供 RViz。 -->
+  <include if="$(arg _mapping_active)" file="$(find fls_mapping)/launch/mapping.launch">
+    <arg name="source" value="sim"/>
+    <arg name="config_file" value="$(eval arg('mapping_config') or find('fls_mapping') + '/config/mapping.yaml')"/>
+    <arg name="max_pose_gap" value="$(arg mapping_max_pose_gap)"/>
+    <arg name="required" value="false"/>
   </include>
 
   <!-- ==================== 6. 声呐目标检测（可复用 launch） ==================== -->

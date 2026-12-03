@@ -20,8 +20,9 @@ SCRIPT_ROOT = Path(__file__).resolve().parents[1]
 if str(SCRIPT_ROOT) not in sys.path:
     sys.path.insert(0, str(SCRIPT_ROOT))
 
-from utils.boundary_constraints import load_boundary_halfspaces
-from utils.sonar_obstacle_avoidance import SonarObstacleAvoidance
+from planners.boundary_constraints import load_boundary_halfspaces
+from planners.tracking_input import TrackingInput, odometry_state, quaternion_yaw
+from planners.sonar_obstacle_avoidance import SonarObstacleAvoidance
 
 
 def wrap_pi(angle):
@@ -62,7 +63,9 @@ class DynamicTargetMPCTracker:
         self.bearing_search_forward_min_scale = float(rospy.get_param('~bearing_search_forward_min_scale', 0.25))
         self.bearing_search_lateral_gain = float(rospy.get_param('~bearing_search_lateral_gain', 0.35))
 
-        self.control_rate = rospy.get_param('~control_rate', 5.0)
+        self.control_rate = float(rospy.get_param('~control_rate', 5.0))
+        if not math.isfinite(self.control_rate) or self.control_rate <= 0:
+            raise ValueError('control_rate must be positive and finite')
         self.dt = rospy.get_param('~mpc_dt', 0.20)
         self.N = rospy.get_param('~horizon_steps', 12)
 
@@ -124,10 +127,9 @@ class DynamicTargetMPCTracker:
         self.n32 = float(dyn.get('n32', 0.0))
         self.n33 = float(dyn.get('n33', 6.0))
 
-        self.have_odom = False
-        self.have_target = False
-        self.latest_bearing = None
-        self.latest_bearing_stamp = None
+        self.odom_input = TrackingInput('odom_timeout', 0.5)
+        self.target_input = TrackingInput('target_timeout', 1.0)
+        self.bearing_sample = None
         self.x = 0.0
         self.y = 0.0
         self.psi = 0.0
@@ -416,41 +418,13 @@ class DynamicTargetMPCTracker:
         self.ubx = ([self.u_max] * self.N) + ([self.v_max] * self.N) + ([math.pi] * self.N)
 
     def odom_cb(self, msg):
-        """
-        功能：执行 `odom_cb` 对应的核心处理逻辑。
-        输入：`msg` 为对应订阅话题的 ROS 消息；其余输入依赖当前对象缓存状态。
-        输出：无显式返回；通过更新内部状态、发布消息或执行副作用完成功能。
-        """
-        self.x = msg.pose.pose.position.x
-        self.y = msg.pose.pose.position.y
-        q = msg.pose.pose.orientation
-        siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
-        cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
-        self.psi = math.atan2(siny_cosp, cosy_cosp)
-        vx_w = msg.twist.twist.linear.x
-        vy_w = msg.twist.twist.linear.y
-        c = math.cos(self.psi)
-        s = math.sin(self.psi)
-        self.u = c * vx_w + s * vy_w
-        self.v = -s * vx_w + c * vy_w
-        self.r = msg.twist.twist.angular.z
-        self.have_odom = True
+        self.odom_input.update(msg.header, odometry_state(msg))
 
     def target_cb(self, msg):
-        """
-        功能：处理目标位姿消息并更新目标状态缓存。
-        输入：`msg` 为对应订阅话题的 ROS 消息；其余输入依赖当前对象缓存状态。
-        输出：无显式返回；通过更新内部状态、发布消息或执行副作用完成功能。
-        """
-        self.target_x = msg.pose.position.x
-        self.target_y = msg.pose.position.y
+        pos = msg.pose.position
         q = msg.pose.orientation
-        has_orientation = abs(q.w) + abs(q.x) + abs(q.y) + abs(q.z) > 1e-8
-        if has_orientation:
-            siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
-            cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
-            self.target_yaw = math.atan2(siny_cosp, cosy_cosp)
-        self.have_target = True
+        yaw = quaternion_yaw(q) if any((q.x, q.y, q.z, q.w)) else self.target_yaw
+        self.target_input.update(msg.header, (pos.x, pos.y, yaw))
 
     def _shift_warm_start(self):
         """
@@ -548,15 +522,16 @@ class DynamicTargetMPCTracker:
         输入：`vx_body`、`vy_body`、`yaw` 为该函数执行所需的输入参数。
         输出：无显式返回；通过更新内部状态、发布消息或执行副作用完成功能。
         """
-        vx_body, vy_body, yaw, _ = self.avoidance.filter_command(vx_body, vy_body, yaw, self.u_max, self.v_max)
+        if yaw is not None:
+            vx_body, vy_body, yaw, _ = self.avoidance.filter_command(
+                vx_body, vy_body, yaw, self.u_max, self.v_max)
         vel_msg = Twist()
         vel_msg.linear.x = vx_body
         vel_msg.linear.y = vy_body
         vel_msg.linear.z = 0.0
-        yaw_msg = Float32()
-        yaw_msg.data = yaw
         self.vel_pub.publish(vel_msg)
-        self.yaw_pub.publish(yaw_msg)
+        if yaw is not None:
+            self.yaw_pub.publish(Float32(data=yaw))
 
     def bearing_cb(self, msg):
         """
@@ -564,8 +539,8 @@ class DynamicTargetMPCTracker:
         输入：`msg` 为 Float32 类型的 ROS 消息。
         输出：无显式返回；更新内部状态。
         """
-        self.latest_bearing = float(msg.data)
-        self.latest_bearing_stamp = rospy.Time.now()
+        angle = float(msg.data)
+        self.bearing_sample = (time.monotonic(), angle) if math.isfinite(angle) else None
 
     def fresh_bearing(self):
         """
@@ -573,12 +548,10 @@ class DynamicTargetMPCTracker:
         输入：无显式输入参数。
         输出：返回有效 bearing 值或 None。
         """
-        if self.latest_bearing is None or self.latest_bearing_stamp is None:
-            return None
-        age = (rospy.Time.now() - self.latest_bearing_stamp).to_sec()
-        if age > max(self.bearing_search_timeout, 0.0):
-            return None
-        return self.latest_bearing
+        sample = self.bearing_sample
+        if sample is not None and time.monotonic() - sample[0] <= self.bearing_search_timeout:
+            return wrap_pi(sample[1])
+        return None
 
     def publish_search_cmd(self):
         """
@@ -612,19 +585,32 @@ class DynamicTargetMPCTracker:
         self.last_cmd_yaw = world_bearing
         self.publish_cmd(vx_cmd, vy_cmd, world_bearing)
 
+    def stop_motion(self, reason):
+        self.last_cmd_u = self.last_cmd_v = 0.0
+        self.last_lam_x = self.last_lam_g = None
+        self.publish_cmd(0.0, 0.0, None)
+        rospy.logwarn_throttle(2.0, 'Target tracking paused: %s', reason)
+
     def run(self):
         """
         功能：执行 `run` 对应的核心处理逻辑。
         输入：无显式输入参数；主要依赖对象当前状态、成员配置或全局上下文。
         输出：无显式返回；持续进入事件循环并保持节点运行。
         """
-        rate = rospy.Rate(self.control_rate)
+        rate = rospy.Rate(self.control_rate, reset=True)
         while not rospy.is_shutdown():
-            if not self.have_odom:
-                rospy.logwarn_throttle(2.0, '[DynamicTargetMPC] waiting for odom...')
+            odom = self.odom_input.read()
+            if odom is None:
+                self.stop_motion('odometry missing, stale or invalid')
                 rate.sleep()
                 continue
-            if not self.have_target:
+            self.x, self.y, self.psi, self.u, self.v, self.r = odom.values
+            target = self.target_input.read()
+            if target is None and self.target_input.latest is not None:
+                self.stop_motion('target input stale or invalid')
+                rate.sleep()
+                continue
+            if target is None:
                 rospy.logwarn_throttle(2.0, '[DynamicTargetMPC] waiting for target; running search behavior...')
                 if self.search_enable:
                     bearing = self.fresh_bearing() if self.bearing_search_enable else None
@@ -634,16 +620,25 @@ class DynamicTargetMPCTracker:
                         self.publish_bearing_search_cmd(bearing)
                 rate.sleep()
                 continue
+            self.target_x, self.target_y, self.target_yaw = target.values
             if not self._refresh_boundary_constraints():
-                self.publish_cmd(0.0, 0.0, self.last_cmd_yaw)
+                self.stop_motion('boundary unavailable')
                 rate.sleep()
                 continue
 
             try:
                 vx_cmd, vy_cmd, yaw_cmd, reached = self.solve_mpc()
+                if not all(map(math.isfinite, (vx_cmd, vy_cmd, yaw_cmd))):
+                    raise ValueError('non-finite command')
             except Exception as exc:
-                rospy.logwarn_throttle(1.0, '[DynamicTargetMPC] solver failed: %s' % str(exc))
-                vx_cmd, vy_cmd, yaw_cmd, reached = 0.0, 0.0, self.last_cmd_yaw, False
+                self.stop_motion('solver failed: ' + str(exc))
+                rate.sleep()
+                continue
+            if (not self.odom_input.fresh(odom) or self.odom_input.read() is None
+                    or not self.target_input.fresh(target) or self.target_input.read() is None):
+                self.stop_motion('input expired or became invalid during the solve')
+                rate.sleep()
+                continue
 
             self.last_cmd_u = vx_cmd
             self.last_cmd_v = vy_cmd
@@ -667,3 +662,6 @@ if __name__ == '__main__':
         DynamicTargetMPCTracker().run()
     except rospy.ROSInterruptException:
         pass
+    except (ValueError, RuntimeError) as exc:
+        rospy.logfatal('Target tracker stopped: %s', exc)
+        sys.exit(1)

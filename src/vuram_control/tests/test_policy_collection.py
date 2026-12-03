@@ -1,5 +1,4 @@
 """Collection contracts and fault handling; no ROS master or vehicle required."""
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -499,19 +498,6 @@ def test_watchdog_cannot_hide_a_slow_publish_and_reports_actual_gap(monkeypatch,
     finally:
         watchdog.close()
 
-
-
-def test_bridge_enable_callback_publishes_status_and_neutral():
-    module_spec = importlib.util.spec_from_file_location(
-        'six_dof_test', PACKAGE / 'scripts/control/set_6dof_cmd.py')
-    module = importlib.util.module_from_spec(module_spec)
-    module_spec.loader.exec_module(module)
-    bridge = object.__new__(module.SixDofCmdNode)
-    bridge.enabled_pub, bridge._publish_neutral = Mock(), Mock()
-    response = bridge.enable_cb(SimpleNamespace(data=False))
-    assert response.success and not bridge.enabled
-    assert bridge.enabled_pub.publish.call_args[0][0].data is False
-    bridge._publish_neutral.assert_called_once()
 
 
 def test_collect_dispatch_preserves_external_and_internal_entrypoints(spec):

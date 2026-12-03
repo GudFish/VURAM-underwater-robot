@@ -6,12 +6,9 @@
 输入：通过 ROS 参数、状态话题、里程计话题和控制输入话题接收运行配置与控制量。
 输出：发布速度、姿态或位置控制相关消息，并维护控制器内部状态。
 """
-import sys
-from pathlib import Path
-
-SCRIPT_ROOT = Path(__file__).resolve().parents[1]
-if str(SCRIPT_ROOT) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_ROOT))
+import math
+import threading
+import time
 
 import rospy
 from geometry_msgs.msg import Twist
@@ -40,6 +37,7 @@ class DepthHoldVelocityMux:
 
         self.control_rate = rospy.get_param('~control_rate', 10.0)
         self.timeout = rospy.get_param('~timeout', 0.5)
+        self.odom_timeout = float(rospy.get_param('~odom_timeout', 0.5))
         self.depth_kp = rospy.get_param('~depth_kp', 0.9)
         self.depth_kd = rospy.get_param('~depth_kd', 0.6)
         self.max_abs_vz = rospy.get_param('~max_abs_vz', 0.25)
@@ -50,145 +48,95 @@ class DepthHoldVelocityMux:
         # 用于只做水平面目标跟踪、不允许 z 方向控制的实验（如 target_tracking_real）。
         self.disable_depth_ctrl = bool(rospy.get_param('~disable_depth_ctrl', False))
 
-        self.current_state = State()
-        self.have_odom = False
+        if not (all(math.isfinite(value) and value > 0 for value in
+                    (self.control_rate, self.timeout, self.odom_timeout, self.max_abs_vz))
+                and all(map(math.isfinite, (self.depth_kp, self.depth_kd,
+                                            self.depth_deadband, self.vz_deadband)))):
+            raise ValueError('invalid depth hold rate, timeout or gains')
+
+        self.lock = threading.Lock()
+        self.odom_time = None
         self.current_z = 0.0
         self.current_vz_enu = 0.0
         self.hold_z = None
         self.last_armed = False
 
-        self.planar_cmd = Twist()
-        self.last_cmd_time = rospy.Time(0)
+        self.planar = None
 
         self.state_sub = rospy.Subscriber(self.state_topic, State, self.state_cb, queue_size=1)
         self.odom_sub = rospy.Subscriber(self.odom_topic, Odometry, self.odom_cb, queue_size=1)
         self.input_sub = rospy.Subscriber(self.input_vel_topic, Twist, self.input_vel_cb, queue_size=1)
-        self.output_pub = rospy.Publisher(self.output_vel_topic, Twist, queue_size=10)
+        self.output_pub = rospy.Publisher(self.output_vel_topic, Twist, queue_size=1)
 
-        period = 1.0 / max(self.control_rate, 1e-3)
-        self.timer = rospy.Timer(rospy.Duration(period), self.timer_cb)
+        period = 1.0 / self.control_rate
+        self.timer = rospy.Timer(rospy.Duration(period), self.timer_cb, reset=True)
         rospy.loginfo('Depth-hold mux started. input=%s output=%s', self.input_vel_topic, self.output_vel_topic)
 
-    @staticmethod
-    def clip(value, vmin, vmax):
-        """
-        功能：对数值进行上下限裁剪。
-        输入：`value`、`vmin`、`vmax` 为该函数执行所需的输入参数。
-        输出：返回裁剪后的数值。
-        """
-        return max(vmin, min(vmax, value))
+    def odom_fresh(self, now):
+        if self.odom_time is None:
+            return False
+        received, stamp = self.odom_time
+        return (0 <= now - received <= self.odom_timeout and not stamp.is_zero()
+                and -.05 <= (rospy.Time.now() - stamp).to_sec() <= self.odom_timeout
+                and all(map(math.isfinite, (self.current_z, self.current_vz_enu))))
 
     def capture_hold_depth(self, reason):
-        """
-        功能：锁存当前深度作为定深参考。
-        输入：`reason` 为该函数执行所需的输入参数。
-        输出：无显式返回；通过更新内部状态或维护对象成员完成功能。
-        """
-        if not self.have_odom:
-            return
-        self.hold_z = self.current_z
-        rospy.loginfo('Depth reference latched from %s: z_ref=%.3f m', reason, self.hold_z)
+        if self.odom_fresh(time.monotonic()):
+            self.hold_z = self.current_z
+            rospy.loginfo('Depth reference latched from %s: z_ref=%.3f m', reason, self.hold_z)
 
     def state_cb(self, msg):
-        """
-        功能：执行 `state_cb` 对应的核心处理逻辑。
-        输入：`msg` 为对应订阅话题的 ROS 消息；其余输入依赖当前对象缓存状态。
-        输出：无显式返回；通过更新内部状态、发布消息或执行副作用完成功能。
-        """
-        armed_rising = (not self.last_armed) and msg.armed
-        armed_falling = self.last_armed and (not msg.armed)
-        self.current_state = msg
-
-        if armed_rising:
-            if self.have_odom:
+        with self.lock:
+            if not self.last_armed and msg.armed:
                 self.capture_hold_depth('arming event')
-            else:
-                rospy.logwarn('Armed before odom available. Depth reference will be latched on first odom.')
-
-        if armed_falling and self.reset_depth_on_rearm:
-            self.hold_z = None
-
-        self.last_armed = msg.armed
+            if self.last_armed and not msg.armed and self.reset_depth_on_rearm:
+                self.hold_z = None
+            self.last_armed = msg.armed
 
     def odom_cb(self, msg):
-        """
-        功能：执行 `odom_cb` 对应的核心处理逻辑。
-        输入：`msg` 为对应订阅话题的 ROS 消息；其余输入依赖当前对象缓存状态。
-        输出：无显式返回；通过更新内部状态、发布消息或执行副作用完成功能。
-        """
-        self.current_z = msg.pose.pose.position.z
-        self.current_vz_enu = msg.twist.twist.linear.z
-        self.have_odom = True
-
-        if self.current_state.armed and self.hold_z is None:
-            self.capture_hold_depth('first odom after arming')
+        with self.lock:
+            self.current_z = msg.pose.pose.position.z
+            self.current_vz_enu = msg.twist.twist.linear.z
+            self.odom_time = (time.monotonic(), msg.header.stamp)
+            if self.last_armed and self.hold_z is None:
+                self.capture_hold_depth('first odom after arming')
 
     def input_vel_cb(self, msg):
-        """
-        功能：执行 `input_vel_cb` 对应的核心处理逻辑。
-        输入：`msg` 为对应订阅话题的 ROS 消息；其余输入依赖当前对象缓存状态。
-        输出：无显式返回；通过更新内部状态、发布消息或执行副作用完成功能。
-        """
-        self.planar_cmd = msg
-        self.last_cmd_time = rospy.Time.now()
+        with self.lock:
+            xy = (msg.linear.x, msg.linear.y)
+            now = time.monotonic()
+            self.planar = (now, xy) if all(map(math.isfinite, xy)) and self.odom_fresh(now) else None
 
     def compute_vz_cmd(self):
-        """
-        功能：根据定深误差计算垂向速度命令。
-        输入：无显式输入参数；主要依赖对象当前状态、成员配置或全局上下文。
-        输出：返回垂向速度命令及对应的深度误差。
-        """
-        if self.hold_z is None or not self.have_odom:
-            return 0.0, 0.0
+        if self.hold_z is None:
+            return 0.0
 
         # Odom z is ENU up-positive. BODY_NED velocity.z is down-positive.
-        z_error_enu = self.hold_z - self.current_z
-        if abs(z_error_enu) < self.depth_deadband and abs(self.current_vz_enu) < self.vz_deadband:
-            return 0.0, z_error_enu
+        error = self.hold_z - self.current_z
+        if abs(error) < self.depth_deadband and abs(self.current_vz_enu) < self.vz_deadband:
+            return 0.0
 
-        vz_cmd = self.depth_kp * z_error_enu + self.depth_kd * self.current_vz_enu
-        vz_cmd = self.clip(vz_cmd, -self.max_abs_vz, self.max_abs_vz)
-        return vz_cmd, z_error_enu
+        command = self.depth_kp * error + self.depth_kd * self.current_vz_enu
+        if not math.isfinite(command):
+            rospy.logwarn_throttle(5.0, 'Depth mux: invalid vertical velocity; commanding zero')
+            return 0.0
+        return max(-self.max_abs_vz, min(self.max_abs_vz, command))
 
     def timer_cb(self, _event):
-        """
-        功能：执行 `timer_cb` 对应的核心处理逻辑。
-        输入：`_event` 为 ROS 定时器事件；运行时还依赖对象内部状态与缓存数据。
-        输出：无显式返回；通过更新内部状态、发布消息或执行副作用完成功能。
-        """
-        if not self.have_odom:
-            rospy.logwarn_throttle(5.0, 'Depth-hold mux waiting for odom...')
-            return
-
-        now = rospy.Time.now()
         out = Twist()
-        if (now - self.last_cmd_time).to_sec() <= self.timeout:
-            out.linear.x = self.planar_cmd.linear.x
-            out.linear.y = self.planar_cmd.linear.y
-        else:
-            rospy.logwarn_throttle(5.0, 'Planar velocity input timeout. Publishing zero vx, vy.')
-
-        # 禁用定深控制时强制 z 指令为 0，仅转发平面 xy 速度
-        if self.disable_depth_ctrl:
-            vz_cmd = 0.0
-            z_error_enu = 0.0
-        else:
-            vz_cmd, z_error_enu = self.compute_vz_cmd()
-        out.linear.z = vz_cmd
-        self.output_pub.publish(out)
-
-        rospy.loginfo_throttle(
-            2.0,
-            'Depth mux: in_xy=(%.2f, %.2f), out_z=%.2f, z_ref=%.2f, z=%.2f, z_err=%.2f'
-            % (
-                out.linear.x,
-                out.linear.y,
-                out.linear.z,
-                self.hold_z if self.hold_z is not None else float('nan'),
-                self.current_z,
-                z_error_enu,
-            ),
-        )
+        with self.lock:
+            now = time.monotonic()
+            if not self.odom_fresh(now):
+                self.planar = None
+                rospy.logwarn_throttle(5.0, 'Depth mux: odometry missing, stale or invalid; commanding zero')
+            else:
+                if self.planar is not None and now - self.planar[0] <= self.timeout:
+                    out.linear.x, out.linear.y = self.planar[1]
+                else:
+                    rospy.logwarn_throttle(5.0, 'Depth mux: planar velocity missing, stale or invalid')
+                if not self.disable_depth_ctrl:
+                    out.linear.z = self.compute_vz_cmd()
+            self.output_pub.publish(out)
 
     def run(self):
         """

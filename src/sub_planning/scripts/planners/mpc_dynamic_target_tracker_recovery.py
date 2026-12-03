@@ -22,8 +22,8 @@ SCRIPT_ROOT = Path(__file__).resolve().parents[1]
 if str(SCRIPT_ROOT) not in sys.path:
     sys.path.insert(0, str(SCRIPT_ROOT))
 
-from utils.boundary_constraints import load_boundary_halfspaces
-from utils.sonar_obstacle_avoidance import SonarObstacleAvoidance
+from planners.boundary_constraints import load_boundary_halfspaces
+from planners.sonar_obstacle_avoidance import SonarObstacleAvoidance
 
 
 def wrap_pi(angle):

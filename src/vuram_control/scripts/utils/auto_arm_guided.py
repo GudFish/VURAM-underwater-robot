@@ -10,6 +10,10 @@
 用法：
   rosrun vuram_control auto_arm_guided.py _arm_delay:=5.0 _scene_timeout:=60.0
 """
+import math
+import threading
+import time
+
 import rospy
 from geometry_msgs.msg import PoseStamped
 from mavros_msgs.msg import State
@@ -18,21 +22,27 @@ from mavros_msgs.srv import CommandBool, SetMode
 
 def guide_and_arm(get_state, set_mode, arming, retry_timeout):
     """Use the reported flight mode and arming state to advance each stage."""
-    deadline = rospy.Time.now().to_sec() + retry_timeout
+    deadline = time.monotonic() + retry_timeout
     guided_confirmed = False
     while not rospy.is_shutdown():
         state = get_state()
+        if state is None:
+            rospy.logwarn('[AutoArm] flight controller left GUIDED; auto-arming cancelled')
+            return False
         guided = state.connected and state.mode == 'GUIDED'
+        if guided_confirmed and not guided:
+            rospy.logwarn('[AutoArm] GUIDED or flight-controller heartbeat lost; auto-arming cancelled')
+            return False
         if guided:
             if not guided_confirmed:
                 guided_confirmed = True
-                deadline = rospy.Time.now().to_sec() + retry_timeout
+                deadline = time.monotonic() + retry_timeout
                 rospy.loginfo('[AutoArm] FCU confirmed GUIDED mode')
             if state.armed:
                 rospy.loginfo('[AutoArm] FCU confirmed armed in GUIDED')
                 return True
 
-        if rospy.Time.now().to_sec() >= deadline:
+        if time.monotonic() >= deadline:
             stage = 'arming in GUIDED' if guided_confirmed else 'GUIDED mode'
             rospy.logerr('[AutoArm] timed out waiting for %s (connected=%s, mode=%s, armed=%s)',
                          stage, state.connected, state.mode or 'unknown', state.armed)
@@ -51,19 +61,27 @@ def guide_and_arm(get_state, set_mode, arming, retry_timeout):
         except rospy.ServiceException as exc:
             rospy.logwarn('[AutoArm] MAVROS service request failed: %s', exc)
 
-        remaining = deadline - rospy.Time.now().to_sec()
+        remaining = deadline - time.monotonic()
         if remaining > 0:
-            rospy.sleep(min(2.0, remaining))
+            time.sleep(min(2.0, remaining))
     return False
 
 
 def main():
     rospy.init_node('auto_arm_guided', anonymous=True)
 
-    arm_delay = rospy.get_param('~arm_delay', 5.0)
-    retry_timeout = rospy.get_param('~retry_timeout', 30.0)
-    scene_timeout = rospy.get_param('~scene_timeout', 60.0)
+    try:
+        arm_delay = float(rospy.get_param('~arm_delay', 5.0))
+        retry_timeout = float(rospy.get_param('~retry_timeout', 30.0))
+        scene_timeout = float(rospy.get_param('~scene_timeout', 60.0))
+    except (TypeError, ValueError):
+        rospy.logerr('[AutoArm] delays and timeouts must be numeric; automatic arming disabled')
+        return
     scene_ready_topic = rospy.get_param('~scene_ready_topic', '/dynamic_target/pose')
+    if not (all(map(math.isfinite, (arm_delay, retry_timeout, scene_timeout)))
+            and arm_delay >= 0 and retry_timeout > 0 and scene_timeout > 0):
+        rospy.logerr('[AutoArm] invalid delay or timeout; automatic arming disabled')
+        return
 
     # ====================================================================
     #  阶段 1: 等待场景就绪（目标与障碍物已生成）
@@ -79,24 +97,27 @@ def main():
 
     rospy.loginfo('[AutoArm] waiting for scene to be ready (topic: %s, timeout: %.1fs)...',
                   scene_ready_topic, scene_timeout)
-    start_wait = rospy.Time.now()
-    while not rospy.is_shutdown() and not scene_ready['flag']:
-        elapsed = (rospy.Time.now() - start_wait).to_sec()
-        if elapsed > scene_timeout:
-            rospy.logerr('[AutoArm] scene not ready after %.1fs, aborting', scene_timeout)
-            return
-        rospy.sleep(0.5)
+    deadline = time.monotonic() + scene_timeout
+    try:
+        while not rospy.is_shutdown() and not scene_ready['flag']:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                rospy.logerr('[AutoArm] scene not ready after %.1fs, aborting', scene_timeout)
+                return
+            time.sleep(min(.5, remaining))
+    finally:
+        sub.unregister()
 
     if rospy.is_shutdown():
         return
-
-    sub.unregister()
 
     # ====================================================================
     #  阶段 2: 场景就绪后再等待 arm_delay 秒（让场景稳定）
     # ====================================================================
     rospy.loginfo('[AutoArm] scene ready, waiting additional %.1fs before arming...', arm_delay)
-    rospy.sleep(arm_delay)
+    deadline = time.monotonic() + arm_delay
+    while not rospy.is_shutdown() and time.monotonic() < deadline:
+        time.sleep(max(0., min(.1, deadline - time.monotonic())))
 
     if rospy.is_shutdown():
         return
@@ -115,15 +136,30 @@ def main():
     set_mode = rospy.ServiceProxy('/mavros/set_mode', SetMode)
     arming = rospy.ServiceProxy('/mavros/cmd/arming', CommandBool)
 
+    lock = threading.Lock()
     state = State()
+    received = None
+    left_guided = False
 
     def state_cb(msg):
-        nonlocal state
-        state = msg
+        nonlocal state, received, left_guided
+        with lock:
+            if state.connected and state.mode == 'GUIDED' and (not msg.connected or msg.mode != 'GUIDED'):
+                left_guided = True
+            state = msg
+            received = time.monotonic()
+
+    def get_state():
+        with lock:
+            if left_guided:
+                return None
+            if received is None or time.monotonic() - received > 3.0:
+                return State()
+            return state
 
     state_sub = rospy.Subscriber('/mavros/state', State, state_cb, queue_size=1)
     try:
-        if guide_and_arm(lambda: state, set_mode, arming, retry_timeout):
+        if guide_and_arm(get_state, set_mode, arming, retry_timeout):
             rospy.loginfo('[AutoArm] auto-arm sequence complete. node exiting.')
             rospy.signal_shutdown('auto_arm_complete')
     finally:

@@ -5,5 +5,6 @@ project(vuram_description)
 find_package(catkin REQUIRED)
 
 ## catkin_package: registers the package so rospack / $(find vuram_description)
-## resolves to this source directory (resources are used in place, no install needed)
+## resolves in both the source workspace and the install space.
 catkin_package()
+install(DIRECTORY urdf meshes DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
