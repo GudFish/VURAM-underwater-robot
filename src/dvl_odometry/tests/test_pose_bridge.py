@@ -83,6 +83,16 @@ def test_encoder_applies_ned_offset():
     assert (message.x, message.y, message.z) == pytest.approx((12., -2., 0.), abs=1e-6)
 
 
+def test_project_position_matches_the_forwarded_ned_position():
+    encoder = PoseEncoder()
+    dr_to_enu = np.array([[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]])
+    projected = PoseEncoder.project_position([2., 1., -.4], dr_to_enu)
+    wire = encoder.observe(int(5e9), int(5e9)+10**7, [2., 1., -.4],
+                           [0., 0., 0., 1.], COV, dr_to_enu=dr_to_enu)
+    message = decode(wire)
+    assert projected == pytest.approx([message.x, message.y, message.z])
+
+
 def test_encoder_aligns_dr_before_applying_gps_offset():
     encoder = PoseEncoder(position_std_min=.1)
     dr_to_enu = np.array([[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]])

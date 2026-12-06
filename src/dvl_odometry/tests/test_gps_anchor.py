@@ -69,44 +69,65 @@ def test_large_offset_converges_without_jump():
 
 def test_snap_first_aligns_large_offset_without_settle_or_ramp():
     anchor = GpsAnchor(settle_s=10., max_snap_m=.1, snap_first=True,
-                       freeze_after_first=True)
-    assert fix(anchor, 0.)
+                       freeze_after_first=True, align_samples=5,
+                       align_window_s=5., align_max_mean_std_m=.2,
+                       align_max_drift_m=.5)
     anchor.set_origin(*ORIGIN)
-    assert anchor.ready_to_align(.1)
-    # The first pose is snapped even though settle_s/max_snap_m would
+    # Multi-fix convergence: one GPS sample is not trusted.
+    for index in range(4):
+        now = index*.2
+        assert fix(anchor, now)
+        assert not anchor.update(np.array([10., 0., 3.]), now)
+    assert not anchor.anchored
+    assert anchor.alignment_sample_count == 4
+    now = 4*.2
+    assert fix(anchor, now)
+    # The converged pose is snapped even though settle_s/max_snap_m would
     # normally delay or ramp a 10 m correction.
-    assert anchor.update(np.array([10., 0.]), .1)
+    assert anchor.update(np.array([10., 0., 3.]), now)
     assert anchor.anchored
     assert np.allclose(anchor.offset_ned, (-10., 0.))
-    assert anchor.state(.1) == 'aligned'
+    assert anchor.state(now) == 'aligned'
+    assert anchor.alignment_quality['samples'] == 5
 
 
 def test_snap_first_accepts_full_ned_pose_and_ignores_depth():
-    anchor = GpsAnchor(snap_first=True, freeze_after_first=True)
-    fix(anchor, 0.)
+    anchor = GpsAnchor(snap_first=True, freeze_after_first=True,
+                       align_samples=3, align_window_s=5.)
     anchor.set_origin(*ORIGIN)
     # PoseEncoder passes the full NED pose, not a pre-trimmed 2-vector.
-    assert anchor.update(np.array([10., -5., 3.]), 0.)
+    for index in range(3):
+        now = index*.2
+        assert fix(anchor, now)
+        anchor.update(np.array([10., -5., 3.]), now)
+    assert anchor.anchored
     assert np.allclose(anchor.offset_ned, (-10., 5.))
 
 
 def test_snap_first_waits_for_a_fresh_fix():
-    anchor = GpsAnchor(snap_first=True, fix_timeout_s=1.)
+    anchor = GpsAnchor(snap_first=True, fix_timeout_s=1., align_samples=2,
+                       align_window_s=2.)
     assert not anchor.update(np.zeros(2), 0.)
     assert not anchor.anchored
     assert fix(anchor, 0.)
     anchor.set_origin(*ORIGIN)
     assert anchor.ready_to_align(.5)
-    assert anchor.update(np.zeros(2), .5)
+    assert not anchor.update(np.zeros(3), .5)   # one sample only
+    assert not anchor.anchored
+    assert fix(anchor, .6)
+    assert anchor.update(np.zeros(3), .6)
     assert anchor.anchored
     assert not anchor.ready_to_align(2.)
 
 
 def test_freeze_after_first_keeps_the_initial_translation():
-    anchor = GpsAnchor(settle_s=.5, snap_first=True, freeze_after_first=True)
-    fix(anchor, 0.)
+    anchor = GpsAnchor(settle_s=.5, snap_first=True, freeze_after_first=True,
+                       align_samples=3, align_window_s=5.)
     anchor.set_origin(*ORIGIN)
-    assert anchor.update(np.array([2., -1.]), 0.)
+    for index in range(3):
+        now = index*.2
+        assert fix(anchor, now)
+        anchor.update(np.array([2., -1.]), now)
     before = anchor.offset_ned.copy()
     for now, dr in ((1., [50., -50.]), (5., [80., 20.]), (20., [-5., 7.])):
         assert fix(anchor, now)
@@ -116,11 +137,46 @@ def test_freeze_after_first_keeps_the_initial_translation():
 
 
 def test_snap_first_needs_fix_and_origin_before_alignment():
-    anchor = GpsAnchor(snap_first=True)
+    anchor = GpsAnchor(snap_first=True, align_samples=2, align_window_s=2.)
     assert not anchor.ready_to_align(0.)
     assert fix(anchor, 0.)
     assert anchor.ready_to_align(0.)
-    assert anchor.update(np.zeros(2), 0.)
+    assert not anchor.update(np.zeros(3), 0.)  # one sample only
+    assert not anchor.anchored
+    assert fix(anchor, .6)
+    assert anchor.update(np.zeros(3), .6)
+    assert anchor.anchored
+
+
+def test_noisy_targets_do_not_converge_and_old_samples_age_out():
+    anchor = GpsAnchor(snap_first=True, align_samples=4, align_window_s=1.,
+                       align_max_mean_std_m=.05, align_max_drift_m=5.)
+    anchor.set_origin(*ORIGIN)
+    for index, dr in enumerate(([10., 0.], [10.5, 0.], [9.5, 0.], [10., 0.])):
+        now = index*.2
+        assert fix(anchor, now)
+        assert not anchor.update(np.r_[dr, 0.], now)
+    assert not anchor.anchored
+    assert anchor.alignment_mean_std > .05
+    # After the noisy window ages out, stable fixes converge.
+    for index in range(4):
+        now = 3. + index*.1
+        assert fix(anchor, now)
+        anchor.update(np.array([10., 0., 0.]), now)
+    assert anchor.anchored
+    assert np.allclose(anchor.offset_ned, (-10., 0.))
+
+
+def test_moving_dr_during_alignment_blocks_convergence():
+    anchor = GpsAnchor(snap_first=True, align_samples=4, align_window_s=100.,
+                       align_max_mean_std_m=10., align_max_drift_m=.1)
+    anchor.set_origin(*ORIGIN)
+    for index, dr in enumerate(([10., 0.], [10.2, 0.], [10.4, 0.], [10.6, 0.])):
+        now = index*.2
+        assert fix(anchor, now)
+        assert not anchor.update(np.r_[dr, 0.], now)
+    assert not anchor.anchored
+    assert anchor.alignment_drift > .1
 
 
 def test_bad_fix_freezes_offset():

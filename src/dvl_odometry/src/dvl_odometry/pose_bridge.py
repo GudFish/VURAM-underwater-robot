@@ -96,6 +96,18 @@ def _wire_covariance(covariance, position_std_min, world_to_ned):
 class PoseEncoder:
     """DVL DR pose -> VISION_POSITION_ESTIMATE wire frame (MAVLink 2)."""
 
+    @staticmethod
+    def project_position(position_enu, dr_to_enu=None):
+        """Translate an ENU position into NED without encoding a message.
+
+        Used by the startup alignment to feed the same NED position that
+        :meth:`observe` will later forward, before a pose is published.
+        """
+        world_to_ned = C_ENU_TO_NED
+        if dr_to_enu is not None:
+            world_to_ned = C_ENU_TO_NED @ np.asarray(dr_to_enu, dtype=float)
+        return world_to_ned @ np.asarray(position_enu, dtype=float)
+
     def __init__(self, source_system=1, source_component=197, timeout=.5,
                  position_std_min=.2):
         if not all(isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 255

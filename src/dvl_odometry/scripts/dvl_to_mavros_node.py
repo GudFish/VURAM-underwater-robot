@@ -30,7 +30,8 @@ class DvlToMavros:
         self.frame = rospy.get_param('~robot_frame', 'base_link')
         self.timeout = positive_param('vel_timeout', .5)
         self.min_rate = positive_param('min_input_rate', 5.)
-        self.gps_align_timeout = positive_param('gps_align_timeout_s', 5.)
+        self.gps_align_timeout = positive_param('gps_align_timeout_s', 20.)
+        self.gps_dedup_window_s = positive_param('gps_dedup_window_s', .01)
         self.encoder = VelocityEncoder(
             source_system=rospy.get_param('~source_system', 1),
             source_component=rospy.get_param('~source_component', 197),
@@ -63,9 +64,14 @@ class DvlToMavros:
             max_snap_m=positive_param('gps_anchor_max_snap_m', 2.),
             fix_timeout_s=positive_param('gps_fix_timeout_s', 2.),
             snap_first=bool(rospy.get_param('~gps_anchor_snap_first', False)),
-            freeze_after_first=bool(rospy.get_param('~gps_anchor_freeze_after_first', False)))
+            freeze_after_first=bool(rospy.get_param('~gps_anchor_freeze_after_first', False)),
+            align_samples=int(rospy.get_param('~gps_anchor_align_samples', 15)),
+            align_window_s=positive_param('gps_anchor_align_window_s', 5.),
+            align_max_mean_std_m=positive_param('gps_anchor_align_max_mean_std_m', .2),
+            align_max_drift_m=positive_param('gps_anchor_align_max_drift_m', .5))
             if self.pose is not None and bool(rospy.get_param('~gps_anchor', True)) else None)
         self.last_dr_ned = None
+        self.alignment_ready = False
         self.flags = dict(mavros=False, connected=None, velocity_valid=None, resetting=None,
                           dr_valid=None)
         self.not_before_ns = 0
@@ -83,6 +89,14 @@ class DvlToMavros:
         self.mavlink_topic = rospy.get_param('~mavlink_topic', '/mavlink/to')
         self.velocity_topic = rospy.get_param('~velocity_topic', '/dvl/velocity')
         self.publisher = rospy.Publisher(self.mavlink_topic, Mavlink, queue_size=1)
+        self.alignment_ready_topic = rospy.get_param('~alignment_ready_topic',
+                                                     '/dvl/alignment_ready')
+        self.alignment_ready_pub = rospy.Publisher(self.alignment_ready_topic, Bool,
+                                                   queue_size=1, latch=True)
+        self.alignment_ready_pub.publish(False)
+        self.last_gps_stamp_ns = None
+        self.last_gps_fix_key = None
+        self.last_gps_fix_received = None
         self.diagnostics = Diagnostics('dvl/fcu_velocity')
         self.subscribers = [rospy.Subscriber(
             rospy.get_param('~state_topic', '/mavros/state'), State,
@@ -160,6 +174,7 @@ class DvlToMavros:
                 self.pose.last_now_ns = None
                 self.pose.clear('ROS clock moved backwards')
             self.fcu_attitude = None
+            self.last_gps_stamp_ns = None
             if self.anchor is not None:
                 self.anchor.invalidate_fix()
             self.input_times.clear()
@@ -227,14 +242,26 @@ class DvlToMavros:
                 return
             self.fcu_attitude = stamp, body_to_enu
 
+    def _announce_alignment(self):
+        if self.alignment_ready:
+            return
+        self.alignment_ready = True
+        self.alignment_ready_pub.publish(True)
+        quality = self.anchor.alignment_quality if self.anchor is not None else None
+        if quality is not None:
+            rospy.loginfo('DVL alignment converged: samples=%d mean_std=%.2fm drift=%.2fm; '
+                          'translation fixed; safe to arm.', quality['samples'],
+                          quality['mean_std'], quality['drift'])
+        else:
+            rospy.loginfo('DVL translation anchored without multi-fix convergence; '
+                          'external nav is ready, verify the offset before arming.')
+
     def gps_position_offset(self, dr_ned):
         self.last_dr_ned = dr_ned
         was_anchored = self.anchor.anchored
         self.anchor.update(dr_ned, time.monotonic())
         if not was_anchored and self.anchor.anchored:
-            rospy.loginfo('DVL translation aligned to GPS local frame on first pose: '
-                          'offset_n=%.2f offset_e=%.2f m', self.anchor.offset_ned[0],
-                          self.anchor.offset_ned[1])
+            self._announce_alignment()
         return self.anchor.offset_ned
 
     def observe_pose(self, message):
@@ -246,26 +273,6 @@ class DvlToMavros:
             if reason:
                 self.pose.clear(reason)
                 return
-            if self.anchor is not None and self.anchor.snap_first and not self.anchor.anchored:
-                # Never publish an unaligned first pose at the DR origin: wait
-                # for the EKF origin and a fresh quality-gated GPS fix so the
-                # first ExternalNav sample already equals the GPS-local pose.
-                # If no usable GPS appears, fall back to the legacy DR-origin
-                # behaviour instead of blocking external nav forever.
-                ready = (self.gps_origin_received and
-                         self.anchor.ready_to_align(time.monotonic()))
-                if not ready:
-                    now_monotonic = time.monotonic()
-                    if self.first_pose_wall is None:
-                        self.first_pose_wall = now_monotonic
-                    if now_monotonic - self.first_pose_wall < self.gps_align_timeout:
-                        self.pose.clear('waiting for fresh GPS fix/EKF origin for first translation alignment')
-                        return
-                    rospy.logwarn('no fresh GPS fix/EKF origin within %.1fs; '
-                                  'forwarding unaligned DVL pose and disabling the one-time alignment',
-                                  self.gps_align_timeout)
-                    self.anchor.snap_first = False
-                    self.anchor.freeze_after_first = False
             stamp = message.header.stamp.to_nsec()
             if stamp < self.pose_not_before_ns:
                 self.pose_rejected += 1
@@ -293,6 +300,34 @@ class DvlToMavros:
                 # Both poses describe the same body. The resulting world-frame
                 # transform stays fixed until DR is reset.
                 dr_to_enu = body_to_enu @ body_to_dr.T
+            position_ned = self.pose.project_position(position, dr_to_enu)
+            if self.anchor is not None and self.anchor.snap_first and not self.anchor.anchored:
+                # Do not publish an unaligned first pose at the DR origin.
+                # Feed the pre-publish NED position into the multi-fix average
+                # until the translation converges, then send the first pose
+                # already placed at the GPS-local position.
+                now_monotonic = time.monotonic()
+                if self.first_pose_wall is None:
+                    self.first_pose_wall = now_monotonic
+                ready = (self.gps_origin_received and
+                         self.anchor.ready_to_align(now_monotonic))
+                if ready:
+                    self.anchor.update(position_ned, now_monotonic)
+                if not self.anchor.anchored:
+                    if now_monotonic - self.first_pose_wall < self.gps_align_timeout:
+                        reason = ('waiting for multi-fix GPS alignment to converge'
+                                  if ready else
+                                  'waiting for fresh GPS fix/EKF origin for first translation alignment')
+                        self.pose.clear(reason)
+                        return
+                    rospy.logwarn('no converged GPS alignment within %.1fs (%s); '
+                                  'forwarding unaligned DVL pose and disabling the one-time alignment',
+                                  self.gps_align_timeout,
+                                  self.anchor.state(now_monotonic))
+                    self.anchor.snap_first = False
+                    self.anchor.freeze_after_first = False
+                else:
+                    self._announce_alignment()
             wire = self.pose.observe(
                 stamp, now, position, quaternion,
                 np.asarray(message.pose.covariance).reshape(6, 6),
@@ -356,8 +391,25 @@ class DvlToMavros:
         with self.lock:
             if not self.flags['mavros']:
                 return
+            now_ros = self.clock()
             stamp = message.header.stamp.to_nsec()
-            age = (self.clock()-stamp)*1e-9 if stamp else 0.
+            if stamp > 0:
+                if self.last_gps_stamp_ns is not None and stamp <= self.last_gps_stamp_ns:
+                    return
+                self.last_gps_stamp_ns = stamp
+            # A MAVLink router can deliver the same GPS_RAW_INT twice with
+            # re-stamped headers; identical content within a few milliseconds
+            # is one sample, not an independent fix for the alignment average.
+            fix_key = (message.fix_type, message.lat, message.lon, message.alt,
+                       message.satellites_visible, message.eph)
+            received = time.monotonic()
+            if (fix_key == self.last_gps_fix_key and
+                    self.last_gps_fix_received is not None and
+                    received - self.last_gps_fix_received <= self.gps_dedup_window_s):
+                return
+            self.last_gps_fix_key = fix_key
+            self.last_gps_fix_received = received
+            age = (now_ros-stamp)*1e-9 if stamp else 0.
             # mavros_msgs/GPSRAW mirrors MAVLink units: degE7 and millimetres.
             self.anchor.observe_fix(
                 message.fix_type, message.satellites_visible, message.eph,
@@ -437,7 +489,16 @@ class DvlToMavros:
                         gps_anchor_updates=self.anchor.updates,
                         gps_anchor_snap_first=self.anchor.snap_first,
                         gps_anchor_freeze_after_first=self.anchor.freeze_after_first,
-                        gps_origin_received=self.gps_origin_received)
+                        gps_origin_received=self.gps_origin_received,
+                        alignment_ready=self.alignment_ready,
+                        alignment_ready_topic=self.alignment_ready_topic,
+                        gps_align_samples=self.anchor.alignment_sample_count,
+                        gps_align_mean_std=(round(self.anchor.alignment_mean_std, 3)
+                                            if self.anchor.alignment_mean_std is not None
+                                            else 'none'),
+                        gps_align_drift=(round(self.anchor.alignment_drift, 3)
+                                         if self.anchor.alignment_drift is not None
+                                         else 'none'))
             self.diagnostics.send(
                 0 if healthy else 1, text, **dict(self.flags, **fields),
                 sent=self.sent, rejected=self.rejected,

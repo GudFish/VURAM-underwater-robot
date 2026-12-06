@@ -95,6 +95,11 @@ def test_dvl_to_mavros_uses_a_single_driver(expand, start_dvl, use_dvl, odom_sou
     # position once and keep that translation fixed for the run.
     assert params['/dvl_to_mavros_node/gps_anchor_snap_first'] is True
     assert params['/dvl_to_mavros_node/gps_anchor_freeze_after_first'] is True
+    assert params['/dvl_to_mavros_node/gps_anchor_align_samples'] == 15
+    assert params['/dvl_to_mavros_node/gps_anchor_align_window_s'] == 5.
+    assert params['/dvl_to_mavros_node/gps_align_timeout_s'] == 20.
+    assert params['/dvl_to_mavros_node/gps_dedup_window_s'] == .01
+    assert params['/dvl_to_mavros_node/alignment_ready_topic'] == '/dvl/alignment_ready'
     if drivers:
         assert params['/dvl_velocity_node/ip'] == '192.168.1.96'
 

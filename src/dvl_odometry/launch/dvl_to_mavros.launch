@@ -41,9 +41,21 @@
        the GPS-local position, and optionally keep that offset fixed. -->
   <arg name="gps_anchor_snap_first" default="false"/>
   <arg name="gps_anchor_freeze_after_first" default="false"/>
-  <!-- Fall back to the legacy DR-origin pose if no fresh GPS/EKF origin
-       arrives for the one-time alignment within this many seconds. -->
-  <arg name="gps_align_timeout_s" default="5.0"/>
+  <!-- Multi-fix convergence before the first aligned pose: average at least
+       this many distinct quality-gated fixes within this window; require the
+       standard error of the mean and the DR displacement to stay below the
+       limits. A single GPS sample is deliberately not trusted. -->
+  <arg name="gps_anchor_align_samples" default="15"/>
+  <arg name="gps_anchor_align_window_s" default="5.0"/>
+  <arg name="gps_anchor_align_max_mean_std_m" default="0.2"/>
+  <arg name="gps_anchor_align_max_drift_m" default="0.5"/>
+  <arg name="alignment_ready_topic" default="/dvl/alignment_ready"/>
+  <!-- GPS_RAW_INT duplicated by a MAVLink router with a re-stamped header is
+       one fix when the content is identical within this receipt window. -->
+  <arg name="gps_dedup_window_s" default="0.01"/>
+  <!-- Fall back to the legacy DR-origin pose if no converged GPS alignment
+       is available within this many seconds. -->
+  <arg name="gps_align_timeout_s" default="20.0"/>
   <arg name="connected_topic" default="/dvl/connected"/>
   <arg name="velocity_valid_topic" default="/dvl/velocity_valid"/>
   <arg name="resetting_topic" default="/dvl/resetting"/>
@@ -109,6 +121,12 @@
     <param name="gps_anchor_max_snap_m" value="$(arg gps_anchor_max_snap_m)"/>
     <param name="gps_anchor_snap_first" type="bool" value="$(arg gps_anchor_snap_first)"/>
     <param name="gps_anchor_freeze_after_first" type="bool" value="$(arg gps_anchor_freeze_after_first)"/>
+    <param name="gps_anchor_align_samples" value="$(arg gps_anchor_align_samples)"/>
+    <param name="gps_anchor_align_window_s" value="$(arg gps_anchor_align_window_s)"/>
+    <param name="gps_anchor_align_max_mean_std_m" value="$(arg gps_anchor_align_max_mean_std_m)"/>
+    <param name="gps_anchor_align_max_drift_m" value="$(arg gps_anchor_align_max_drift_m)"/>
+    <param name="alignment_ready_topic" value="$(arg alignment_ready_topic)"/>
+    <param name="gps_dedup_window_s" value="$(arg gps_dedup_window_s)"/>
     <param name="gps_align_timeout_s" value="$(arg gps_align_timeout_s)"/>
   </node>
 </launch>
