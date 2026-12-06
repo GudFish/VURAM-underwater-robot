@@ -18,7 +18,8 @@ def next_iteration(data_dir):
     """Continue numbering across the inbox and learner's archived/rejected files."""
     parent = os.path.dirname(os.path.abspath(data_dir))
     maximum = -1
-    for directory in (data_dir, os.path.join(parent, 'rollouts'), os.path.join(parent, 'rejected')):
+    for directory in (data_dir, os.path.join(data_dir, 'incomplete'),
+                      os.path.join(parent, 'rollouts'), os.path.join(parent, 'rejected')):
         for path in glob.glob(os.path.join(directory, 'ep_*.h5')):
             match = re.match(r'ep_(\d+)(?:_|\.h5$)', os.path.basename(path))
             if match:
@@ -167,17 +168,22 @@ class LapRecorder:
             self.step_index += 1
         return terminal
 
-    def finish(self):
+    def finish(self, termination_reason='time_limit', allow_incomplete=False):
         if not self.save_data:
             raise ValueError('data saving is disabled')
-        if len(self.rows) != self.trajectory.intervals + 1:
+        complete = len(self.rows) == self.trajectory.intervals + 1
+        if not complete and not allow_incomplete:
             raise ValueError('cannot export an incomplete lap')
+        if not self.rows:
+            raise ValueError('cannot export an empty lap')
         allocator = self.contract.allocator
         attrs = dict(schema_version=4, observation_encoding='body_relative_tracking_v1',
                      episode_id='ep_{:06d}_ros_{}'.format(self.iteration, uuid.uuid4().hex),
                      iteration=self.iteration, mode=getattr(self.policy, 'controller_type', 'policy'), seed=0,
                      policy_version=int(self.policy.version), dr={}, ref=self.trajectory.params,
-                     reward_weights=self.contract.reward_weights, termination_reason='time_limit',
+                     reward_weights=self.contract.reward_weights,
+                     termination_reason=str(termination_reason)[:256],
+                     episode_complete=complete,
                      dt_ctrl=self.trajectory.dt, episode_len_s=self.trajectory.duration,
                      n_steps=len(self.rows), condition_name='real_robot',
                      collection_source='ros_real_robot', motor_force_source='nominal_allocator_estimate',

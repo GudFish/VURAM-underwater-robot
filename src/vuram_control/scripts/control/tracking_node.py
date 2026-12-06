@@ -12,7 +12,7 @@ from sensor_msgs.msg import Imu
 from std_msgs.msg import Bool
 
 from data_collection.contract import TrainingContract
-from data_collection.episodes import EpisodeWriter, LapRecorder, next_iteration
+from data_collection.episodes import EpisodeWriter, LapRecorder, next_iteration, write_episode
 from trajectory.figure8 import FixedFigure8
 from control.state import PoseState
 from control.dvl_health import DvlHealth
@@ -239,6 +239,8 @@ def run_tracking_node(spec, episode_len_s, source_factory):
     check_imu = rospy.get_param('~check_mavros_imu', odom_topic.endswith('/local_position/odom'))
     imu_stream = StreamMonitor('MAVROS IMU', window=window) if check_imu else None
     reloader = writer = thrusters = pose = viz = watchdog = reference_source = None
+    lap = None
+    stop_reason = 'ROS shutdown'
     subscribers = []
     try:
         reloader = source_factory(contract, model_root)
@@ -446,11 +448,25 @@ def run_tracking_node(spec, episode_len_s, source_factory):
             with timing.measure('wait_next_tick'):
                 time.sleep(max(0., tick + spec['dt'] - time.monotonic()))
     except (Exception, KeyboardInterrupt) as exc:
+        stop_reason = str(exc) or type(exc).__name__
         if external:
             rospy.logerr('external tracking stopped: %s', exc)
         else:
-            rospy.logerr('collection stopped; incomplete lap discarded: %s', exc)
+            rospy.logerr('collection stopped: %s', stop_reason)
     finally:
+        if (not external and writer is not None and lap is not None and lap.rows
+                and len(lap.rows) < lap.trajectory.intervals + 1):
+            try:
+                partial_dir = os.path.join(writer.data_dir, 'incomplete')
+                os.makedirs(partial_dir, exist_ok=True)
+                partial_bundle, partial_extras = lap.finish(
+                    termination_reason='interrupted: {}'.format(stop_reason),
+                    allow_incomplete=True)
+                partial_path = write_episode(partial_bundle, partial_extras, partial_dir)
+                rospy.logwarn('saved incomplete real-robot lap: %s (%d rows, reason=%s)',
+                              partial_path, partial_bundle.n_steps, stop_reason)
+            except Exception as save_error:
+                rospy.logerr('failed to save incomplete real-robot lap: %s', save_error)
         # LIFO cleanup also drains completed laps if another cleanup raises.
         # Each resource is registered only after successful construction.
         with ExitStack() as cleanup:
