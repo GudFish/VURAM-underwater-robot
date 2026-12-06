@@ -27,6 +27,10 @@
   <arg name="use_dvl" default="false"/>
   <arg name="start_dvl" default="false"/>
   <arg name="dvl_to_mavros" default="false"/>
+  <!-- One-time first-pose translation alignment for the DVL external-nav
+       bridge; keep it on for tracking so the control frame cannot drift. -->
+  <arg name="gps_anchor_snap_first" default="true"/>
+  <arg name="gps_anchor_freeze_after_first" default="true"/>
   <arg name="odom_source" default="mavros"/>
   <arg name="dvl_ip" default="192.168.1.95"/>
   <arg name="dvl_mode" default="dvl_fused"/>
@@ -93,6 +97,8 @@
     <arg name="start_driver" value="$(eval arg('start_dvl') and not arg('start_dvl_odometry'))"/>
     <arg name="ip" value="$(arg dvl_ip)"/>
     <arg name="state_topic" value="$(arg state_topic)"/>
+    <arg name="gps_anchor_snap_first" value="$(arg gps_anchor_snap_first)"/>
+    <arg name="gps_anchor_freeze_after_first" value="$(arg gps_anchor_freeze_after_first)"/>
   </include>
 
   <!-- ==================== 预留节点 ==================== -->

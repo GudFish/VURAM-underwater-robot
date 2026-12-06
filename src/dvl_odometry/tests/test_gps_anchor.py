@@ -67,6 +67,62 @@ def test_large_offset_converges_without_jump():
     assert anchor.offset_ned[0] == pytest.approx(-10.*(1.-math.exp(-1.)), rel=1e-6)
 
 
+def test_snap_first_aligns_large_offset_without_settle_or_ramp():
+    anchor = GpsAnchor(settle_s=10., max_snap_m=.1, snap_first=True,
+                       freeze_after_first=True)
+    assert fix(anchor, 0.)
+    anchor.set_origin(*ORIGIN)
+    assert anchor.ready_to_align(.1)
+    # The first pose is snapped even though settle_s/max_snap_m would
+    # normally delay or ramp a 10 m correction.
+    assert anchor.update(np.array([10., 0.]), .1)
+    assert anchor.anchored
+    assert np.allclose(anchor.offset_ned, (-10., 0.))
+    assert anchor.state(.1) == 'aligned'
+
+
+def test_snap_first_accepts_full_ned_pose_and_ignores_depth():
+    anchor = GpsAnchor(snap_first=True, freeze_after_first=True)
+    fix(anchor, 0.)
+    anchor.set_origin(*ORIGIN)
+    # PoseEncoder passes the full NED pose, not a pre-trimmed 2-vector.
+    assert anchor.update(np.array([10., -5., 3.]), 0.)
+    assert np.allclose(anchor.offset_ned, (-10., 5.))
+
+
+def test_snap_first_waits_for_a_fresh_fix():
+    anchor = GpsAnchor(snap_first=True, fix_timeout_s=1.)
+    assert not anchor.update(np.zeros(2), 0.)
+    assert not anchor.anchored
+    assert fix(anchor, 0.)
+    anchor.set_origin(*ORIGIN)
+    assert anchor.ready_to_align(.5)
+    assert anchor.update(np.zeros(2), .5)
+    assert anchor.anchored
+    assert not anchor.ready_to_align(2.)
+
+
+def test_freeze_after_first_keeps_the_initial_translation():
+    anchor = GpsAnchor(settle_s=.5, snap_first=True, freeze_after_first=True)
+    fix(anchor, 0.)
+    anchor.set_origin(*ORIGIN)
+    assert anchor.update(np.array([2., -1.]), 0.)
+    before = anchor.offset_ned.copy()
+    for now, dr in ((1., [50., -50.]), (5., [80., 20.]), (20., [-5., 7.])):
+        assert fix(anchor, now)
+        assert anchor.update(np.array(dr), now)
+        np.testing.assert_array_equal(anchor.offset_ned, before)
+    assert anchor.state(20.) == 'aligned'
+
+
+def test_snap_first_needs_fix_and_origin_before_alignment():
+    anchor = GpsAnchor(snap_first=True)
+    assert not anchor.ready_to_align(0.)
+    assert fix(anchor, 0.)
+    assert anchor.ready_to_align(0.)
+    assert anchor.update(np.zeros(2), 0.)
+
+
 def test_bad_fix_freezes_offset():
     anchor = GpsAnchor(settle_s=.5)
     fix(anchor, 0.)

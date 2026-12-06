@@ -10,6 +10,9 @@ a GPS-referenced local frame instead of switching EKF sources:
   * while the fix stays healthy the offset (GPS-local NED minus DVL DR) is
     tracked with a slow low-pass, so the forwarded position converges to the
     global frame without injecting GPS noise;
+  * with ``snap_first`` the first pose is aligned immediately even for a large
+    offset, and ``freeze_after_first`` keeps that translation fixed so a
+    tracking run does not chase a moving coordinate frame;
   * a bad or missing fix freezes the offset, so after a dive the position
     continues from the last GPS-corrected point with only DVL dead-reckoning
     error;
@@ -26,11 +29,19 @@ import numpy as np
 
 
 class GpsAnchor:
-    """Track a GPS-derived NED offset with quality gating and immediate freeze."""
+    """Track a GPS-derived NED offset with quality gating and immediate freeze.
+
+    ``snap_first`` skips the settle/slow-ramp startup when a quality-gated,
+    fresh fix and an origin are available: the first DVL pose is placed at the
+    GPS-local position immediately instead of starting at the DR origin.
+    ``freeze_after_first`` then keeps that offset for the rest of the run so
+    the control frame cannot move under the controller; a DVL reset still
+    shifts the frozen offset for continuity.
+    """
 
     def __init__(self, min_fix_type=3, min_satellites=10, max_hdop=1.5,
                  settle_s=3., tau_s=10., max_snap_m=2., earth_radius=6371000.,
-                 fix_timeout_s=2.):
+                 fix_timeout_s=2., snap_first=False, freeze_after_first=False):
         if isinstance(min_fix_type, bool) or not isinstance(min_fix_type, int) or not 1 <= min_fix_type <= 8:
             raise ValueError('min_fix_type must be an integer in 1..8')
         if isinstance(min_satellites, bool) or not isinstance(min_satellites, int) or not 0 <= min_satellites <= 64:
@@ -38,12 +49,16 @@ class GpsAnchor:
         if not all(math.isfinite(v) and v > 0 for v in
                    (max_hdop, settle_s, tau_s, max_snap_m, earth_radius, fix_timeout_s)):
             raise ValueError('GPS anchor limits must be finite and positive')
+        if not isinstance(snap_first, bool) or not isinstance(freeze_after_first, bool):
+            raise ValueError('snap_first/freeze_after_first must be booleans')
         self.min_fix_type = min_fix_type
         self.min_satellites = min_satellites
         self.max_eph = max_hdop*100.          # GPS_RAW_INT eph is HDOP scaled by 100
         self.settle_s = settle_s
         self.tau_s = tau_s
         self.max_snap_m = max_snap_m
+        self.snap_first = snap_first
+        self.freeze_after_first = freeze_after_first
         self.earth_radius = earth_radius
         self.fix_timeout_s = fix_timeout_s
         self.origin = None                    # (lat, lon, alt)
@@ -52,6 +67,7 @@ class GpsAnchor:
         self.good_since = None
         self.offset_ned = np.zeros(2)         # north, east (m)
         self.anchored = False
+        self.frozen = False
         self.last_update = None
         self.updates = 0
 
@@ -106,24 +122,70 @@ class GpsAnchor:
         """True once the fix has been continuously healthy for settle_s."""
         return self._fix_is_fresh(now) and now-self.good_since >= self.settle_s
 
+    def ready_to_align(self, now):
+        """True when a quality-gated, fresh fix and an origin allow a snap."""
+        try:
+            now = float(now)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        return (self.fix is not None and self.origin is not None and
+                self._fix_is_fresh(now))
+
+    def _target(self, dr_ned, now):
+        """GPS-local minus DR position in NED, or None without a fresh fix."""
+        if not self.ready_to_align(now):
+            return None
+        dr = np.asarray(dr_ned, dtype=float)
+        # Callers pass the full NED pose; only the horizontal axes are anchored.
+        if dr.ndim != 1 or dr.size < 2 or not np.isfinite(dr).all():
+            return None
+        target = self.local_ned(self.fix[0], self.fix[1]) - dr[:2]
+        return target if np.isfinite(target).all() else None
+
     def update(self, dr_ned, now):
-        """Track the offset from the current healthy fix; False while frozen."""
-        if not self.healthy(now):
-            self.last_update = None
-            return False
-        target = self.local_ned(self.fix[0], self.fix[1]) - np.asarray(dr_ned, dtype=float)[:2]
-        if not np.isfinite(target).all():
-            return False
+        """Track the offset; False while the first snap waits for a fix."""
         if not self.anchored:
+            if self.snap_first:
+                # Bypass settle_s/max_snap_m: the first forwarded pose must
+                # equal the current GPS-local position, not the DR origin.
+                target = self._target(dr_ned, now)
+                if target is None:
+                    self.last_update = None
+                    return False
+                self.offset_ned = target.copy()
+                self.anchored = True
+                self.frozen = self.freeze_after_first
+                self.last_update = float(now)
+                self.updates += 1
+                return True
+            if not self.healthy(now):
+                self.last_update = None
+                return False
+            target = self._target(dr_ned, now)
+            if target is None:
+                return False
             # A small startup offset snaps once. A large one converges slowly.
             self.offset_ned = target.copy() if np.linalg.norm(target) <= self.max_snap_m \
                 else np.zeros(2)
             self.anchored = True
-            self.last_update = now
+            self.frozen = self.freeze_after_first
+            self.last_update = float(now)
             self.updates += 1
             return True
+        if self.frozen:
+            # The one-time translation is intentionally fixed for this run;
+            # the DVL reset hook may still shift it to preserve continuity.
+            self.last_update = float(now)
+            self.updates += 1
+            return True
+        if not self.healthy(now):
+            self.last_update = None
+            return False
+        target = self._target(dr_ned, now)
+        if target is None:
+            return False
         previous = self.last_update
-        self.last_update = now
+        self.last_update = float(now)
         if previous is None or not 0 < now-previous <= self.fix_timeout_s:
             # Start with a new time base after a GPS or DR gap.
             return False
@@ -142,6 +204,8 @@ class GpsAnchor:
             self.last_update = None
 
     def state(self, now):
+        if self.anchored and self.frozen:
+            return 'aligned'
         if self.anchored and not self.healthy(now):
             return 'frozen'
         if not self._fix_is_fresh(now):

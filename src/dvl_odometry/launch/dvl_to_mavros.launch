@@ -36,6 +36,14 @@
   <arg name="gps_fix_timeout_s" default="2.0"/>
   <arg name="gps_anchor_tau_s" default="10.0"/>
   <arg name="gps_anchor_max_snap_m" default="2.0"/>
+  <!-- First-pose translation alignment: use a fresh quality-gated fix and the
+       EKF origin immediately (no settle/ramp), place the first DVL pose at
+       the GPS-local position, and optionally keep that offset fixed. -->
+  <arg name="gps_anchor_snap_first" default="false"/>
+  <arg name="gps_anchor_freeze_after_first" default="false"/>
+  <!-- Fall back to the legacy DR-origin pose if no fresh GPS/EKF origin
+       arrives for the one-time alignment within this many seconds. -->
+  <arg name="gps_align_timeout_s" default="5.0"/>
   <arg name="connected_topic" default="/dvl/connected"/>
   <arg name="velocity_valid_topic" default="/dvl/velocity_valid"/>
   <arg name="resetting_topic" default="/dvl/resetting"/>
@@ -99,5 +107,8 @@
     <param name="gps_fix_timeout_s" value="$(arg gps_fix_timeout_s)"/>
     <param name="gps_anchor_tau_s" value="$(arg gps_anchor_tau_s)"/>
     <param name="gps_anchor_max_snap_m" value="$(arg gps_anchor_max_snap_m)"/>
+    <param name="gps_anchor_snap_first" type="bool" value="$(arg gps_anchor_snap_first)"/>
+    <param name="gps_anchor_freeze_after_first" type="bool" value="$(arg gps_anchor_freeze_after_first)"/>
+    <param name="gps_align_timeout_s" value="$(arg gps_align_timeout_s)"/>
   </node>
 </launch>

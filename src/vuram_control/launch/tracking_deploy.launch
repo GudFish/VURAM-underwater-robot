@@ -32,7 +32,7 @@
        The tangent follows the starting heading; plane z adds ref_z_offset
        to the initial measured z. ROS z is up: negative offsets go deeper. -->
   <arg name="episode_len_s" default="60.0"/>
-  <arg name="ref_speed" default="0.6"/>
+  <arg name="ref_speed" default="0.4"/>
   <arg name="figure8_ratio" default="0.4"/>
   <arg name="ref_z_offset" default="0.0"/>
 
@@ -52,6 +52,11 @@
   <arg name="use_dvl" default="false"/>
   <arg name="start_dvl" default="false"/>
   <arg name="dvl_to_mavros" default="false"/>
+  <!-- One-time first-pose translation alignment for DVL external nav: align
+       the first pose to the GPS-local/EKF-origin position and keep the frame
+       fixed, instead of jumping to the DR origin and ramping for ~10 s. -->
+  <arg name="gps_anchor_snap_first" default="true"/>
+  <arg name="gps_anchor_freeze_after_first" default="true"/>
   <arg name="dvl_ip" default="192.168.1.95"/>
   <!-- Device fusion estimates body angular rates from successive DR attitudes. -->
   <arg name="dvl_mode" default="dvl_fused"/>
@@ -95,6 +100,8 @@
     <arg name="use_dvl" value="$(arg use_dvl)"/>
     <arg name="start_dvl" value="$(arg start_dvl)"/>
     <arg name="dvl_to_mavros" value="$(arg dvl_to_mavros)"/>
+    <arg name="gps_anchor_snap_first" value="$(arg gps_anchor_snap_first)"/>
+    <arg name="gps_anchor_freeze_after_first" value="$(arg gps_anchor_freeze_after_first)"/>
     <arg name="dvl_ip" value="$(arg dvl_ip)"/>
     <arg name="dvl_mode" value="$(arg dvl_mode)"/>
     <arg name="dvl_odom_rate" value="$(arg dvl_odom_rate)"/>

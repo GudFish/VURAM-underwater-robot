@@ -57,7 +57,7 @@ def test_exact_duplicate_push_is_idempotent():
     assert ready(monitor, now, stamp) is None
 
 
-def test_same_source_stamp_at_new_receipts_does_not_count_as_valid_data():
+def test_sustained_duplicate_stamps_stall_without_erasing_healthy_rate():
     monitor = StreamMonitor()
     now, stamp = feed(monitor)
     for elapsed in np.arange(1, 10) / 30.:
@@ -65,8 +65,25 @@ def test_same_source_stamp_at_new_receipts_does_not_count_as_valid_data():
     reason = monitor.freshness_reason(now + elapsed, stamp + elapsed, .2)
     assert 'timestamp stalled' in reason
     assert 'last advance age=0.300s' in reason
-    assert 'source=0.00Hz' in monitor.summary(now + elapsed)
+    # Duplicates do not count as new state, but the last healthy source rate
+    # remains visible in the diagnostic summary instead of being zeroed.
+    assert 'source=0.00Hz' not in monitor.summary(now + elapsed)
     assert ready(monitor, now + elapsed, stamp + elapsed) is not None
+
+
+def test_interleaved_duplicate_deliveries_qualify_at_unique_source_rate():
+    monitor = StreamMonitor()
+    # 20 Hz unique samples, each delivered twice ~25 ms apart (the MAVLink
+    # router duplicate pattern that previously blocked startup forever).
+    for index in range(41):
+        stamp = 1000. + index / 20.
+        monitor.push(stamp, 10. + index / 20.)
+        monitor.push(stamp, 10. + index / 20. + .025)
+    now = 10. + 40 / 20. + .025
+    assert ready(monitor, now, 1002.) is None
+    summary = monitor.summary(now)
+    assert 'receive=40.00Hz source=20.00Hz' in summary
+    assert 'coverage=' in summary
 
 
 @pytest.mark.parametrize('delta, expected', [(.3, 'header is stale: age=0.300s'),
@@ -119,14 +136,23 @@ def test_timestamp_rollback_is_reported_and_startup_can_recover():
     assert ready(monitor, now + .01 + 31 / 30., stamp - .1 + 31 / 30.) is None
 
 
-def test_repeated_timestamp_resets_startup_coverage_then_recovers():
+def test_one_duplicate_stamp_is_tolerated_and_a_sustained_stall_recovers():
     monitor = StreamMonitor()
     now, stamp = feed(monitor, duration=1.)
+    # A single duplicated delivery after a healthy window must not reset the
+    # continuous qualification; this is the router double-send pattern.
     monitor.push(stamp, now + .01)
-    assert 'coverage=0.000s' in ready(monitor, now + .01, stamp)
+    assert ready(monitor, now + .01, stamp + .01) is None
+    # A sustained frozen source is still a stall.
+    for index in range(1, 10):
+        monitor.push(stamp, now + .01 + index / 30.)
+    assert 'timestamp stalled' in monitor.freshness_reason(
+        now + .01 + 9 / 30., stamp + .01 + 9 / 30., .2)
+    # A new advancing epoch recovers after a full window.
     for index in range(1, 32):
-        monitor.push(stamp + index / 30., now + .01 + index / 30.)
-    assert ready(monitor, now + .01 + 31 / 30., stamp + 31 / 30.) is None
+        monitor.push(stamp + index / 30., now + .01 + 9 / 30. + index / 30.)
+    recovered = now + .01 + 9 / 30. + 31 / 30.
+    assert ready(monitor, recovered, stamp + 31 / 30.) is None
 
 
 def test_retention_is_time_based_at_high_frequency_and_keeps_predecessor():

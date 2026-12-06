@@ -91,6 +91,10 @@ def test_dvl_to_mavros_uses_a_single_driver(expand, start_dvl, use_dvl, odom_sou
     assert params['/dvl_to_mavros_node/state_topic'] == '/robot/state'
     assert params['/dvl_to_mavros_node/send_position'] is True
     assert params['/dvl_to_mavros_node/gps_anchor'] is True
+    # The tracking deployment must align the first DVL pose to the GPS-local
+    # position once and keep that translation fixed for the run.
+    assert params['/dvl_to_mavros_node/gps_anchor_snap_first'] is True
+    assert params['/dvl_to_mavros_node/gps_anchor_freeze_after_first'] is True
     if drivers:
         assert params['/dvl_velocity_node/ip'] == '192.168.1.96'
 
