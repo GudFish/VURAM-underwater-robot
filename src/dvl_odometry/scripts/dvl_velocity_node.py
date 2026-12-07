@@ -17,6 +17,7 @@ from tf.transformations import quaternion_from_euler
 from dvl_odometry.core import UNKNOWN_VARIANCE, RateLimiter, covariance, finite, frd_to_flu
 from dvl_odometry.ros_support import Diagnostics, positive_param
 from dvl_odometry.transport import JsonClient
+from dvl_odometry.timing import MeasurementClock
 
 
 class DvlVelocityNode:
@@ -53,6 +54,7 @@ class DvlVelocityNode:
         self.dr_times = deque(maxlen=50)
         self.last_vel = self.last_dr = None
         self.device_time = ''
+        self.measurement_clock = MeasurementClock()
         self.vel_valid_pub.publish(False)
         self.dr_valid_pub.publish(False)
         self.connected_pub.publish(False)
@@ -172,9 +174,15 @@ class DvlVelocityNode:
                     raise
 
     def on_velocity(self, message):
-        stamp = rospy.Time.now()
-        now = stamp.to_sec()
-        self.last_vel = now
+        received = rospy.Time.now()
+        now = received.to_sec()
+        stamp_ns = self.measurement_clock.stamp(
+            'velocity', round(float(message['time_of_validity'])*1000), received.to_nsec(),
+            round(float(message['time_of_transmission'])*1000))
+        stamp = rospy.Time(stamp_ns//10**9, stamp_ns % 10**9)
+        if now-stamp.to_sec() > self.vel_timeout:
+            raise ValueError('stale DVL velocity measurement')
+        self.last_vel = stamp.to_sec()
         self.velocity_times.append(now)
         self.device_time = str(message.get('time_of_validity', 'unavailable'))
         self.vel_valid = message.get('velocity_valid') is True and message['type'] == 'velocity'
@@ -193,7 +201,7 @@ class DvlVelocityNode:
             value.radiation_type = Range.ULTRASOUND
             value.min_range, value.max_range, value.range = 0.05, 50., altitude
             self.alt_pub.publish(value)
-        if not self.limiter.allow(now):
+        if not self.limiter.allow(stamp.to_sec()):
             return
         raw = TwistWithCovarianceStamped()
         raw.header.stamp, raw.header.frame_id = stamp, self.dvl_frame
@@ -211,9 +219,14 @@ class DvlVelocityNode:
         self.velocity_pub.publish(output)
 
     def on_pose(self, message):
-        stamp = rospy.Time.now()
+        received = rospy.Time.now()
+        stamp_ns = self.measurement_clock.stamp(
+            'pose', round(float(message['ts'])*1e9), received.to_nsec())
+        stamp = rospy.Time(stamp_ns//10**9, stamp_ns % 10**9)
+        if (received-stamp).to_sec() > self.dr_timeout:
+            raise ValueError('stale DVL pose measurement')
         self.last_dr = stamp.to_sec()
-        self.dr_times.append(self.last_dr)
+        self.dr_times.append(received.to_sec())
         self.dr_valid = message.get('status', 0) == 0
         self.dr_valid_pub.publish(self.dr_valid)
         if not self.dr_valid:

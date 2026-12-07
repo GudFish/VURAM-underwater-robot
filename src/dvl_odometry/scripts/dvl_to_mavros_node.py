@@ -17,6 +17,7 @@ from geometry_msgs.msg import PoseWithCovarianceStamped, TwistWithCovarianceStam
 from mavros_msgs.msg import GPSRAW, Mavlink, State
 from sensor_msgs.msg import Imu
 from std_msgs.msg import Bool
+from tf.transformations import quaternion_slerp
 
 from dvl_odometry.gps_anchor import GpsAnchor
 from dvl_odometry.pose_bridge import PoseEncoder, quat_xyzw_to_matrix
@@ -47,7 +48,8 @@ class DvlToMavros:
             if self.send_position else None)
         self.align_dr_frame = self.pose is not None and bool(rospy.get_param('~align_dr_frame', True))
         self.dr_to_enu = None
-        self.fcu_attitude = None
+        self.fcu_attitudes = deque(maxlen=200)
+        self.pending_pose = None
         # Host-side GPS anchor: keeps the forwarded DVL position in the GPS
         # frame while the fix is healthy and freezes the offset on loss.
         # snap_first places the first pose at the current GPS-local position
@@ -173,7 +175,8 @@ class DvlToMavros:
                 self.pose.highest_stamp_ns = None
                 self.pose.last_now_ns = None
                 self.pose.clear('ROS clock moved backwards')
-            self.fcu_attitude = None
+            self.fcu_attitudes.clear()
+            self.pending_pose = None
             self.last_gps_stamp_ns = None
             if self.anchor is not None:
                 self.anchor.invalidate_fix()
@@ -189,7 +192,8 @@ class DvlToMavros:
             return
         with self.lock:
             if key == 'mavros' and not value:
-                self.fcu_attitude = None
+                self.fcu_attitudes.clear()
+                self.pending_pose = None
                 if self.anchor is not None:
                     self.anchor.invalidate_fix()
             if key == 'resetting' and value and self.flags[key] is not True:
@@ -201,7 +205,8 @@ class DvlToMavros:
                     self.anchor.on_dvl_reset(self.last_dr_ned)
                 self.last_dr_ned = None
                 self.dr_to_enu = None
-                self.fcu_attitude = None
+                self.fcu_attitudes.clear()
+                self.pending_pose = None
             self.flags[key] = bool(value)
             reason = self.gate_reason()
             if reason:
@@ -233,14 +238,31 @@ class DvlToMavros:
             stamp = message.header.stamp.to_nsec()
             if stamp <= 0 or message.orientation_covariance[0] < 0:
                 return
-            if self.fcu_attitude is not None and stamp <= self.fcu_attitude[0]:
+            if self.fcu_attitudes and stamp <= self.fcu_attitudes[-1][0]:
                 return
             q = message.orientation
+            quaternion = [q.x, q.y, q.z, q.w]
             try:
-                body_to_enu = quat_xyzw_to_matrix([q.x, q.y, q.z, q.w])
+                quat_xyzw_to_matrix(quaternion)
             except ValueError:
                 return
-            self.fcu_attitude = stamp, body_to_enu
+            self.fcu_attitudes.append((stamp, quaternion))
+            if self.pending_pose is not None:
+                self.observe_pose(self.pending_pose)
+
+    def attitude_at(self, stamp, now):
+        for index, (upper_stamp, upper_q) in enumerate(self.fcu_attitudes):
+            if upper_stamp == stamp and abs(now-stamp) <= self.attitude_timeout_ns:
+                return quat_xyzw_to_matrix(upper_q)
+            if upper_stamp > stamp:
+                if index == 0:
+                    return None
+                lower_stamp, lower_q = self.fcu_attitudes[index-1]
+                if max(abs(now-lower_stamp), abs(now-upper_stamp)) > self.attitude_timeout_ns:
+                    return None
+                fraction = (stamp-lower_stamp)/(upper_stamp-lower_stamp)
+                return quat_xyzw_to_matrix(quaternion_slerp(lower_q, upper_q, fraction))
+        return None
 
     def _announce_alignment(self):
         if self.alignment_ready:
@@ -284,13 +306,12 @@ class DvlToMavros:
                           pose.orientation.z, pose.orientation.w]
             dr_to_enu = self.dr_to_enu
             if self.align_dr_frame and dr_to_enu is None:
-                if self.fcu_attitude is None:
-                    self.pose.clear('waiting for FC attitude to align DVL DR frame')
+                body_to_enu = self.attitude_at(stamp, now)
+                if body_to_enu is None:
+                    self.pending_pose = message
+                    self.pose.clear('waiting for FC attitudes bracketing DVL pose timestamp')
                     return
-                attitude_stamp, body_to_enu = self.fcu_attitude
-                if max(abs(now-attitude_stamp), abs(stamp-attitude_stamp)) > self.attitude_timeout_ns:
-                    self.pose.clear('waiting for fresh FC attitude near DVL pose timestamp')
-                    return
+                self.pending_pose = None
                 try:
                     body_to_dr = quat_xyzw_to_matrix(quaternion)
                 except ValueError:

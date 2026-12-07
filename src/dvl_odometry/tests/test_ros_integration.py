@@ -809,3 +809,20 @@ def test_sitl_gps_position_with_dvl_velocity_gps_loss_and_recovery(sitl_velocity
              timeout=25.)
     rig.set_param('EK3_SRC1_POSXY', 3.)
     wait_for(lambda: rig.latest['EKF_STATUS_REPORT'].flags & mav.EKF_POS_HORIZ_ABS, timeout=25.)
+
+
+def test_sitl_combined_dvl_position_and_velocity_turn(sitl_velocity_factory):
+    rig = sitl_velocity_factory(external_position=True)
+    wait_for(lambda: any(status.name == 'dvl/fcu_velocity' and
+                         any(value.key == 'pose_sent' and int(value.value) > 5 for value in status.values)
+                         for array in rig.diagnostics for status in array.status), timeout=15.)
+    rig.arm()
+    start_truth, start_estimate, _ = rig.snapshot()
+    rig.manual = (250, 0, 500, 0)
+    time.sleep(4.)
+    rig.manual = (200, 120, 500, 350)
+    time.sleep(5.)
+    truth, estimate, state = rig.snapshot()
+    assert np.linalg.norm(truth-start_truth) > .5
+    assert abs(state.yaw) > .2
+    assert np.linalg.norm((estimate-start_estimate)-(truth-start_truth)) < .7

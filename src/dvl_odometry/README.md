@@ -115,7 +115,7 @@ ROS `/dvl/velocity` 已是 FLU，转发时执行 `(vx, vy, vz) → (vx, -vy, -vz
 RViz RobotModel 红色）。因此 `send_position=true`（默认）时，节点还把
 `/dvl/dead_reckoning`（A50 原生航位推算位姿）转成 `VISION_POSITION_ESTIMATE`（ID **102**）：
 
-- A50 的 DR 坐标轴随设备启动或复位时的车体姿态确定。首次发送及检测到复位后，节点匹配 `/mavros/imu/data` 和 DR 的姿态，计算 `R_dr→enu = R_body→enu · R_body→drᵀ`，在同一 DR 周期内固定使用这个旋转。
+- A50 的 DR 坐标轴随设备启动或复位时的车体姿态确定。首次发送及检测到复位后，节点缓存 `/mavros/imu/data`，用包围 DR 时间戳的两帧四元数插值，匹配同一时刻的姿态，计算 `R_dr→enu = R_body→enu · R_body→drᵀ`，在同一 DR 周期内固定使用这个旋转。DR 先到时只暂存最新一帧，等待匹配 IMU，不拿最新姿态直接代替历史姿态。
 - DR 位置、姿态和位置协方差先按该旋转对齐 ENU，再转成 NED/FRD。位置协方差只发送对角线，标准差下限为 `position_std_min`。
 - 启动时确认飞控罗盘航向和磁偏角正确，且 DVL 安装方向已对齐车体。节点等待新鲜的飞控姿态后发送位置观测，速度按自己的有效性门控发送。
 - 位置发送要求 MAVROS 和 DVL 已连接、`/dvl/dr_valid=true`、DVL 复位已结束。
@@ -125,13 +125,19 @@ RViz RobotModel 红色）。因此 `send_position=true`（默认）时，节点�
 保持 `EK3_SRC1_POSZ=1`（飞控水压计/Baro）约束深度；不要把 POSZ 设为 6。
 原生 DR 的 `(0,0,0)` 是 DVL 最近一次复位的位置。GPS 锚定会把水平位置平移到 GPS 投影所用的原点。
 
+初始对齐不能消除 DVL 内置陀螺在运行中的航向漂移。若 DVL DR 航向逐渐偏离飞控
+航向，DR 位置变化方向会与飞控按自身姿态解释的机体速度冲突；GPS 平移锚定也不能
+校正这种随时间变化的旋转。不要在运行中直接旋转整条绝对位置来追随飞控航向，
+这会绕原点造成位置跳变。诊断时同时记录原始 DR、速度、FC IMU 和融合里程计，
+比较同一时刻的方向；仅看 `/mavros/local_position/odom` 无法判定偏差来自哪个输入。
+
 | launch 参数 | 默认 | 含义 |
 |---|---|---|
 | `send_position` | `true` | false 时只转发速度（旧行为） |
 | `pose_topic` / `dr_valid_topic` | `/dvl/dead_reckoning` / `/dvl/dr_valid` | 位置输入与有效性标志 |
 | `position_std_min` / `pose_timeout` | `0.2` m / `0.5` s | 位置噪声下限与时间戳最大年龄 |
 | `align_dr_frame` | `true` | 对齐原生 DR 坐标轴。只有输入位姿已在真北对齐的 ENU 中时才设为 `false` |
-| `attitude_topic` / `attitude_timeout` | `/mavros/imu/data` / `0.3` s | 飞控姿态输入，以及姿态的新鲜度和与 DR 的时间差上限 |
+| `attitude_topic` / `attitude_timeout` | `/mavros/imu/data` / `0.3` s | 飞控姿态输入，以及用于插值的 IMU 样本最大年龄 |
 
 ### GPS 锚定：GPS 可用时自适应校正位置
 
@@ -335,7 +341,18 @@ A50 FRD → ROS FLU：位置/速度 `(x,-y,-z)`，姿态 `(roll,-pitch,-yaw)`，
 **默认 DVL 输出轴已对齐车体，DVL 测量原点与 base_link 重合**；未补偿非零安装杆臂或任意安装倾角，实际安装须校准或增加外参处理。
 两种模式的 `odom` 方向均由 DVL 重置时刻定义。
 
-DVL 消息使用主机接收时间，不假定设备时钟同步；设备 `time_of_validity` 保留在诊断中。
+DVL 消息使用映射到 ROS 时钟的设备测量时间。速度的 `time_of_validity`、
+`time_of_transmission`（微秒）和 DR 的 `ts`（秒）必须存在且属于同一设备时钟，
+不要求它与主机的绝对时间一致。驱动共享一份最小接收减发送时间偏移，保留设备
+处理延迟、量测间隔和已建立基准后的网络积压；重复、倒序及过期报告不重新盖章发布。
+重连保留时间基准；ROS 时间倒退会建立新的映射。设备时钟本身倒退时拒收旧时标，
+确认设备已稳定后重启驱动以重新建基准。固定的最小网络延迟和首次连接前的积压
+无法仅靠单向报文测出；长时间运行仍建议配置设备 NTP。
+
+已核查的 ArduSub 4.2 速度融合路径使用 FC 接收时刻减 `VISO_DELAY_MS`，不使用
+`VISION_POSITION_DELTA` 的远端时间戳。修正 ROS 时间戳可拒绝过期数据、匹配姿态及
+保留正确的速度采样间隔，但不能替代该固件的延迟补偿；应实测延迟后配置飞控，
+不能仅凭话题频率或把 `VISO_DELAY_MS` 一律设为零来判断时序正确。
 
 ## 初始化、失锁、重置和 TF
 
@@ -539,5 +556,8 @@ rosservice call /dvl_simulator/imu_enabled 'data: true'
 python3 -m pytest -q src/dvl_odometry/tests
 ```
 
-回归会启动独立端口的 ROS master 和模拟器，不连接飞控。
+回归会启动独立端口的 ROS master 和模拟器，不连接真实飞控。
+存在本地 ArduSub SITL 二进制时还测试速度融合、GPS 位置加 DVL 速度，以及 DVL
+位置和速度联合融合转向；真值来自 `SIM_STATE`，不从 EKF 输出反向生成假 DVL。
+可用 `ARDUSUB_SITL_BINARY` 指定二进制路径；没有该程序时跳过 SITL 项。
 真机验收还需在水中检查：实际速度/DR 频率、三轴速度符号、压力深度基准、安装外参、失锁诊断、恢复底锁及 reset 后参考系变化；模拟测试不能代替水中精度测量。
